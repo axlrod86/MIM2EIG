@@ -22,7 +22,7 @@ if ($BaselineDataPath -and -not (Test-Path $BaselineDataPath)) { Write-Warning "
 
 New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 
-Write-Host "=== MIM2EID Full Pipeline v3.0 ==="
+Write-Host "=== MIM2EID Full Pipeline v3.2 (MPR-Centric) ==="
 Write-Host "Schema: $SchemaPath"
 Write-Host "Data: $DataPath"
 Write-Host ""
@@ -37,6 +37,54 @@ function Get-MimAttr($fragment, $attrName) {
         return ($vals -join '|')
     }
     return ''
+}
+
+# v3.2: Parse a single MIM Sync Rule flow XML fragment (export-flow / import-flow) into structured rule(s).
+function ConvertFrom-FlowXml {
+    param([string]$flowXml, [string]$flowType)
+    $rules = @()
+    if (-not $flowXml) { return $rules }
+    try {
+        $decoded = [System.Web.HttpUtility]::HtmlDecode($flowXml)
+        $flowMatches = [regex]::Matches($decoded, '(?s)<(export-flow|import-flow)([^>]*)>(.*?)</(?:export-flow|import-flow)>')
+        foreach ($m in $flowMatches) {
+            $tag = $m.Groups[1].Value
+            $body = $m.Groups[3].Value
+            $direction = if ($tag -eq 'export-flow') { 'Outbound' } else { 'Inbound' }
+            $allowsNull = if ($m.Groups[2].Value -match 'allows-null="([^"]+)"') { $Matches[1] } else { '' }
+            $srcAttr = ''; $srcConst = ''; $srcType = ''
+            if ($body -match '(?s)<src>\s*<attr>([^<]+)</attr>\s*</src>') {
+                $srcAttr = $Matches[1]; $srcType = 'Attribute'
+            } elseif ($body -match '(?s)<src>([^<]*)</src>') {
+                $srcConst = $Matches[1]; $srcType = if ($srcConst) { 'Constant' } else { 'None' }
+            }
+            $dest = if ($body -match '<dest>([^<]+)</dest>') { $Matches[1] } else { '' }
+            $scoping = if ($body -match '(?s)<scoping>(.*?)</scoping>') { $Matches[1].Trim() } else { '' }
+            $fnId = ''; $fnIsCustom = ''; $fnArgs = ''
+            if ($body -match '(?s)<fn\s+id="([^"]+)"\s+isCustomExpression="([^"]+)">(.*?)</fn>') {
+                $fnId = $Matches[1]; $fnIsCustom = $Matches[2]
+                $argMatches = [regex]::Matches($Matches[3], '<arg>([^<]+)</arg>')
+                $fnArgs = ($argMatches | ForEach-Object { $_.Groups[1].Value }) -join ', '
+            }
+            $isExpression = [bool]$fnId
+            $isConditional = [bool]$scoping
+            $expressionDisplay = if ($fnId) { "$fnId($fnArgs)" } else { '' }
+            $rules += [PSCustomObject]@{
+                FlowType = $flowType
+                Direction = $direction
+                Source = if ($srcAttr) { $srcAttr } else { $srcConst }
+                SourceType = $srcType
+                Destination = $dest
+                IsExpression = $isExpression
+                Expression = $expressionDisplay
+                ExpressionIsCustom = ($fnIsCustom -eq 'true')
+                IsConditional = $isConditional
+                Condition = $scoping
+                AllowsNull = $allowsNull
+            }
+        }
+    } catch { }
+    return ,$rules
 }
 
 # ===== PHASE 1: Schema =====
@@ -281,16 +329,68 @@ while ($reader.ReadToFollowing('ExportObject')) {
             $dn = Get-MimAttr $fragment 'DisplayName'
             $direction = Get-MimAttr $fragment 'FlowType'
             $connSys = Get-MimAttr $fragment 'ConnectedSystem'
+            if (-not $connSys) { $connSys = Get-MimAttr $fragment 'ManagementAgentID' }
             $connObjType = Get-MimAttr $fragment 'ConnectedObjectType'
             $mvObjType = Get-MimAttr $fragment 'ILMObjectType'
             $precedence = Get-MimAttr $fragment 'Precedence'
+            $createCs = Get-MimAttr $fragment 'CreateConnectedSystemObject'
+            $createIlm = Get-MimAttr $fragment 'CreateILMObject'
+            $discCs = Get-MimAttr $fragment 'DisconnectConnectedSystemObject'
+            $outFilterBased = Get-MimAttr $fragment 'msidmOutboundIsFilterBased'
+            $connFilter = Get-MimAttr $fragment 'ConnectorFilter'
+            $outScopingFilter = Get-MimAttr $fragment 'msidmOutboundScopingFilter'
+            $relCriteriaRaw = Get-MimAttr $fragment 'RelationshipCriteria'
             $guid = if ($fragment -match '<ObjectIdentifier>urn:uuid:([^<]+)</ObjectIdentifier>') { $Matches[1] } else { '' }
             if ($dn -and $guid) { $guidToName[$guid] = $dn }
             if ($connSys -match 'urn:uuid:(.+)') { $connSys = $Matches[1] }
+
+            # --- Parse RelationshipCriteria (join keys) ---
+            $relCriteria = [System.Collections.ArrayList]::new()
+            if ($relCriteriaRaw) {
+                try {
+                    $decodedRel = [System.Web.HttpUtility]::HtmlDecode($relCriteriaRaw)
+                    $condMatches = [regex]::Matches($decodedRel, '(?s)<condition>\s*<ilmAttribute>([^<]+)</ilmAttribute>\s*<csAttribute>([^<]+)</csAttribute>\s*</condition>')
+                    foreach ($cm in $condMatches) {
+                        [void]$relCriteria.Add([PSCustomObject]@{ MvAttr=$cm.Groups[1].Value; CsAttr=$cm.Groups[2].Value })
+                    }
+                } catch { }
+            }
+
+            # --- Parse PersistentFlow + InitialFlow + ConditionalFlowRules into structured flow rules ---
+            $flowRules = [System.Collections.ArrayList]::new()
+            # PersistentFlow + InitialFlow values come back from Get-MimAttr as '|'-joined strings
+            $persistentRaw = Get-MimAttr $fragment 'PersistentFlow'
+            $initialRaw = Get-MimAttr $fragment 'InitialFlow'
+            $conditionalRaw = Get-MimAttr $fragment 'ConditionalFlowRules'
+            foreach ($pf in ($persistentRaw -split '\|')) {
+                if ($pf) { (ConvertFrom-FlowXml -flowXml $pf -flowType 'Persistent') | ForEach-Object { [void]$flowRules.Add($_) } }
+            }
+            foreach ($if_ in ($initialRaw -split '\|')) {
+                if ($if_) { (ConvertFrom-FlowXml -flowXml $if_ -flowType 'Initial') | ForEach-Object { [void]$flowRules.Add($_) } }
+            }
+            foreach ($cf in ($conditionalRaw -split '\|')) {
+                if ($cf) { (ConvertFrom-FlowXml -flowXml $cf -flowType 'Conditional') | ForEach-Object { [void]$flowRules.Add($_) } }
+            }
+
+            # Decode FlowType to readable direction
+            $dirLabel = switch ($direction) { '0' { 'Inbound' } '1' { 'Outbound' } default { $direction } }
+
             $syncRules.Add([PSCustomObject]@{
-                DisplayName=$dn; Direction=$direction; ConnectedSystem=$connSys
+                DisplayName=$dn; Direction=$direction; DirectionLabel=$dirLabel
+                ConnectedSystem=$connSys
                 ConnectedObjectType=$connObjType; MetaverseObjectType=$mvObjType
                 Precedence=$precedence; ObjectGuid=$guid
+                # --- NEW v3.2: Object Lifecycle Behavior ---
+                CreatesConnectedSystemObject = ($createCs -eq 'True')
+                CreatesMetaverseObject = ($createIlm -eq 'True')
+                DisconnectsConnectedSystemObject = ($discCs -eq 'True')
+                OutboundIsFilterBased = ($outFilterBased -eq 'True')
+                ConnectorFilter = $connFilter
+                OutboundScopingFilter = $outScopingFilter
+                RelationshipCriteria = $relCriteria
+                # --- NEW v3.2: Attribute Flow Rules ---
+                FlowRules = $flowRules
+                FlowRuleCount = $flowRules.Count
             })
         }
         'ma-data' {
@@ -421,8 +521,8 @@ Write-Host "Phase 6/8: Applying recommendations..."
 
 # Helper: build structured FullRecommendation hashtable
 function New-FullRec {
-    param([string]$Title, [string]$Description, [string[]]$Steps, [string[]]$Details, [string]$Template)
-    return @{ Title = $Title; Description = $Description; Steps = $Steps; Details = $Details; Template = $Template }
+    param([string]$Title, [string]$Description, [string[]]$Steps, [string[]]$Details, [string]$Template, [string[]]$Limitations)
+    return @{ Title = $Title; Description = $Description; Steps = $Steps; Details = $Details; Template = $Template; Limitations = $Limitations }
 }
 
 # Helper: get per-activity recommendation (for multi-activity workflows)
@@ -656,1045 +756,1176 @@ foreach ($row in $customSchemaRows) {
     }
 }
 
-# MPR recs
-foreach ($m in $customMprs) {
-    $rec = ''; $just = ''; $conf = ''; $fullRec = $null
-    # Build description of what this MPR does in MIM
-    $mprDesc = "Management Policy Rule '$($m.DisplayName)' (Type: $($m.MPRType), Action: $($m.ActionType))."
-    $principalSetName = if ($m.PrincipalSet -and $guidToName.ContainsKey(($m.PrincipalSet -replace 'urn:uuid:',''))) { $guidToName[($m.PrincipalSet -replace 'urn:uuid:','')] } else { '' }
-    $resourceSetName = if ($m.ResourceCurrentSet -and $guidToName.ContainsKey(($m.ResourceCurrentSet -replace 'urn:uuid:',''))) { $guidToName[($m.ResourceCurrentSet -replace 'urn:uuid:','')] } else { '' }
-    if ($principalSetName) { $mprDesc += " Requestors: '$principalSetName'." }
-    if ($resourceSetName) { $mprDesc += " Target resources: '$resourceSetName'." }
-    if ($m.GrantRight -match 'True') { $mprDesc += " Grants permissions on attributes: $($m.ActionParameters)." }
-    if ($m.ActionWorkflows) {
-        $wfNames = ($m.ActionWorkflows -split '\|') | ForEach-Object { $g = $_.Trim() -replace 'urn:uuid:',''; if ($guidToName.ContainsKey($g)) { $guidToName[$g] } else { $g.Substring(0,[Math]::Min(8,$g.Length)) } }
-        $mprDesc += " Action Workflows: $($wfNames -join ', ')."
+# --- MPR-centric v3.2 helpers (Test-EntraFeasibility, Resolve-WorkflowsFromGuidString, Resolve-SetObj, Get-MprTargetObjectKind) ---
+# Hard-coded Entra feasibility reference. Each template entry returns:
+#   Feasibility = 'Direct'|'Partial'|'Gap'
+#   Limitations = string[]
+#   Adjustments = string[]
+function Test-EntraFeasibility {
+    param([string]$TemplateId, [hashtable]$Context)
+    $result = @{ Feasibility='Direct'; Limitations=@(); Adjustments=@() }
+    switch ($TemplateId) {
+        'CSA' {
+            $targetType = $Context['TargetObjectType']
+            $dataType = $Context['DataType']
+            if ($targetType -notin @('Person','User','ServicePrincipal')) {
+                $result.Feasibility='Gap'
+                $result.Limitations += "Custom Security Attributes are only supported on User and Service Principal objects (not '$targetType')."
+                $result.Adjustments += "Use Schema Extension Attribute on '$targetType' via Microsoft Graph instead."
+            }
+            if ($dataType -match 'DateTime|Date') {
+                $result.Feasibility = if ($result.Feasibility -eq 'Gap') { 'Gap' } else { 'Partial' }
+                $result.Limitations += "CSA does not support DateTime data type (supports String, Integer, Boolean only)."
+                $result.Adjustments += "Store value as ISO 8601 String (e.g., '2024-01-15T00:00:00Z'); handle date comparison in policy/Logic App."
+            }
+        }
+        'SchemaExt' {
+            $targetType = $Context['TargetObjectType']
+            if ($targetType -notin @('Person','User','Group','Device','Application','ServicePrincipal','Organization','Contact')) {
+                $result.Feasibility='Gap'
+                $result.Limitations += "Schema Extensions are supported only on User/Group/Device/Application/ServicePrincipal/Organization/Contact (not '$targetType')."
+                $result.Adjustments += "Use an external repository (Dataverse / Cosmos DB / Azure SQL)."
+            }
+        }
+        'DynGroup' {
+            $targetType = $Context['TargetObjectType']
+            if ($targetType -notin @('Person','User','Device')) {
+                $result.Feasibility='Partial'
+                $result.Limitations += "Dynamic Groups support only User and Device member types (not '$targetType')."
+                $result.Adjustments += "For Group-of-Group scenarios, use a Dynamic Administrative Unit instead."
+            }
+        }
+        'DynAU' {
+            $targetType = $Context['TargetObjectType']
+            if ($targetType -notin @('Person','User','Group')) {
+                $result.Feasibility='Partial'
+                $result.Limitations += "Dynamic Administrative Units support User or Group only (not '$targetType')."
+            }
+        }
+        'LCW' {
+            $targetType = $Context['TargetObjectType']
+            $action = $Context['ActionType']
+            if ($targetType -notin @('Person','User','')) {
+                $result.Feasibility='Gap'
+                $result.Limitations += "Lifecycle Workflows operate on User objects only (not '$targetType')."
+                $result.Adjustments += "Use Logic App / Power Automate with Graph API to drive lifecycle changes on '$targetType'."
+            }
+            if ($action -match 'Read') {
+                $result.Feasibility='Partial'
+                $result.Limitations += "Read-only operations don't map to LCW (LCW is for lifecycle-event-driven changes)."
+            }
+        }
+        'AP-Approval' {
+            $stages = [int]($Context['ApprovalStages'])
+            if ($stages -gt 2) {
+                $result.Feasibility='Partial'
+                $result.Limitations += "Access Packages support at most 2 native approval stages (requested: $stages)."
+                $result.Adjustments += "Implement stages 3+ via Logic App approval flow chained after the AP stage 2 approval."
+            }
+            $approvalSubject = $Context['ApprovalSubject']
+            if ($approvalSubject -match 'User-CRUD|Group-CRUD|Create User|Delete User|Create Group|Delete Group') {
+                $result.Feasibility='Gap'
+                $result.Limitations += "Native Access Package approval cannot gate User/Group create or delete operations."
+                $result.Adjustments += "Build a Power Automate approval flow + Graph API call that performs the create/delete after approval."
+            }
+        }
+        'AU-ScopedRole' {
+            # Always feasible for User/Group within an AU
+            $attrLevelGrant = [bool]$Context['AttributeLevelGrant']
+            $builtInOnly = [bool]$Context['BuiltInAttributesOnly']
+            if ($attrLevelGrant -and $builtInOnly) {
+                $result.Feasibility='Partial'
+                $result.Limitations += "Entra scoped roles grant entire role permissions (e.g., 'User Administrator') — not per-attribute write."
+                $result.Adjustments += "For attribute-level write control on custom attrs use CSA. For built-in attrs, the scoped role is the closest equivalent."
+            }
+        }
+        'MyGroups' {
+            $sourceOfAuthority = $Context['GroupSourceOfAuthority']
+            if ($sourceOfAuthority -match 'AD|On-Prem') {
+                $result.Feasibility='Partial'
+                $result.Limitations += "MyGroups self-service requires the group to be cloud-mastered. AD-synced groups must have their Source of Authority flipped to Entra first."
+                $result.Adjustments += "Plan SoA flip via Entra Connect cloud-mastering OR migrate the group to a new cloud-only group."
+            }
+        }
+        'ConnectSync' { }   # AD→Entra always feasible
+        'CloudSync' { }     # Preferred path; always feasible for AD inbound
+        'IPP-API' {
+            $sourceKind = $Context['SourceSystemKind']
+            if ($sourceKind -match 'AD$') {
+                $result.Feasibility='Partial'
+                $result.Limitations += "Inbound Provisioning API is for HR/external systems. AD inbound should use Connect Sync or Cloud Sync."
+            }
+        }
+        'EApp-SCIM' {
+            $targetHasScim = [bool]$Context['TargetHasSCIM']
+            if (-not $targetHasScim -and $Context['TargetSystemKind'] -notmatch 'Gallery|SAP|ServiceNow|Workday|Salesforce|Box|GSuite|Workplace|Slack') {
+                $result.Feasibility='Partial'
+                $result.Limitations += "Target system has no documented SCIM endpoint / gallery connector. Provisioning will require a Logic App custom SCIM bridge OR ECMA Connector Host."
+                $result.Adjustments += "Option A: ECMA Connector Host (on-prem agent + SQL/LDAP/Web Services connector). Option B: Logic App that translates Entra provisioning events to the target API."
+            }
+        }
+        'ECMA' { }
+        'CustomSCIM-LogicApp' { $result.Feasibility='Partial' }
+        'CA-Policy' { }
+        'SSPR' { }
+        'CustomObject' {
+            $result.Feasibility='Gap'
+            $result.Limitations += "Entra ID does not support custom object types beyond User/Group/Device/Application/ServicePrincipal/AU/Organization."
+            $result.Adjustments += "Store the data in an external repository (Dataverse for low-code UI; Cosmos DB for flexible schema; Azure SQL for relational data). Build a Power Apps canvas app + Power Automate / Logic App for CRUD + governance."
+        }
+        'Power-Automate-Approval-UserCRUD' {
+            $result.Feasibility='Gap'
+            $result.Limitations += "User CRUD (create/delete) is not supported by native Access Package approval workflows."
+            $result.Adjustments += "Implement via Power Automate Approvals + Graph API POST/DELETE /users."
+        }
+        'Retire' { $result.Feasibility='Direct' }
+        'Review' { $result.Feasibility='Partial' }
+        default { }
     }
-    if ($m.AuthorizationWorkflows) {
-        $wfNames = ($m.AuthorizationWorkflows -split '\|') | ForEach-Object { $g = $_.Trim() -replace 'urn:uuid:',''; if ($guidToName.ContainsKey($g)) { $guidToName[$g] } else { $g.Substring(0,[Math]::Min(8,$g.Length)) } }
-        $mprDesc += " Authorization Workflows: $($wfNames -join ', ')."
-    }
-    if ($m.Disabled -match 'True') { $mprDesc += " STATUS: DISABLED." }
+    return $result
+}
 
-    if ($m.Disabled -match 'True') {
-        $rec = 'Evaluate for retirement'; $just = 'MPR is disabled.'; $conf = 'N/A'
-        $fullRec = New-FullRec -Title 'Retire Disabled MPR' -Description $mprDesc -Steps @('1. Verify this MPR has been disabled intentionally and no active processes depend on it.','2. Document the original purpose for audit trail.','3. Remove from MIM configuration during decommission.') -Details @('Disabled MPRs have no equivalent needed in Entra ID.') -Template 'Retire'
+# Resolve list of WF objects from a pipe-separated GUID string
+function Resolve-WorkflowsFromGuidString {
+    param([string]$GuidString)
+    $result = @()
+    if (-not $GuidString) { return $result }
+    foreach ($g in ($GuidString -split '\|')) {
+        $g = ($g.Trim() -replace 'urn:uuid:','')
+        if (-not $g) { continue }
+        $wf = $customWfs | Where-Object { $_.ObjectGuid -eq $g } | Select-Object -First 1
+        if (-not $wf) { $wf = $workflows | Where-Object { $_.ObjectGuid -eq $g } | Select-Object -First 1 }
+        if ($wf) { $result += $wf } else { $result += [PSCustomObject]@{ DisplayName="(unresolved WF $($g.Substring(0,[Math]::Min(8,$g.Length))))"; ObjectGuid=$g; Activities=''; HasSyncRuleScope='No'; SyncRuleRefs=@(); WorkflowType='Unknown' } }
+    }
+    return $result
+}
+
+# Resolve a Set by GUID string (returns custom Set if available, otherwise a stub with the resolved name)
+function Resolve-SetObj {
+    param([string]$GuidString)
+    if (-not $GuidString) { return $null }
+    $g = ($GuidString.Trim() -replace 'urn:uuid:','')
+    if (-not $g) { return $null }
+    $s = $customSets | Where-Object { $_.ObjectGuid -eq $g } | Select-Object -First 1
+    if ($s) { return $s }
+    $s = $sets | Where-Object { $_.ObjectGuid -eq $g } | Select-Object -First 1
+    if ($s) { return $s }
+    $nm = if ($guidToName.ContainsKey($g)) { $guidToName[$g] } else { "(built-in or unknown set: $($g.Substring(0,[Math]::Min(8,$g.Length))))" }
+    return [PSCustomObject]@{ DisplayName=$nm; ObjectGuid=$g; MembershipType='Unknown'; Filter=''; ReferencedAttributes=''; ComponentId="set-$g" }
+}
+
+# Compute a per-MPR "kind" useful for pattern classification (target object type heuristic)
+function Get-MprTargetObjectKind {
+    param($MprAnalysis)
+    $candidates = @()
+    foreach ($setCtx in @($MprAnalysis.ResourceCurrentSetObj, $MprAnalysis.ResourceFinalSetObj)) {
+        if ($setCtx -and $setCtx.Filter) {
+            $f = [System.Web.HttpUtility]::HtmlDecode($setCtx.Filter)
+            if ($f -match '/(Person|User|Group|Contact|Device|Application|ServicePrincipal|ma-data|SynchronizationRule|WorkflowDefinition|Set|ManagementPolicyRule)\b') { $candidates += $Matches[1] }
+        }
+        if ($setCtx -and $setCtx.DisplayName -match '\b(Person|User|Group|Contractor|Employee|Account)\b') { $candidates += $Matches[1] }
+    }
+    if ($candidates.Count -eq 0) { return 'Person' }   # default
+    # Normalize Person/User -> Person
+    $c = $candidates[0]
+    if ($c -match 'Contractor|Employee|Account') { return 'Person' }
+    return $c
+}
+
+# --- Pattern classifier + narrative builder ---
+
+# Pattern classifier — returns ordered list of pattern IDs (handles hybrids)
+function Get-MprPatterns {
+    param($Mpr, $RelWfs)
+    if ($Mpr.Disabled -match 'True') { return @('P0') }
+    $patterns = @()
+
+    # Authentication gate
+    if ($Mpr.AuthenticationWorkflows) {
+        $isPwdContext = ($Mpr.ActionParameters -match 'Password|Credential' -or $Mpr.DisplayName -match 'Password|Credential|Reset|Registration')
+        if ($isPwdContext) { $patterns += 'P6a' } else { $patterns += 'P6b' }
+    }
+    # Authorization (approval)
+    if ($Mpr.AuthorizationWorkflows) { $patterns += 'P5' }
+
+    # Action workflow patterns
+    if ($Mpr.ActionWorkflows) {
+        $allActivities = @()
+        $anyHasSr = $false
+        foreach ($wf in $RelWfs.Action) {
+            if ($wf.Activities) { $allActivities += ($wf.Activities -split ',\s*') }
+            if ($wf.HasSyncRuleScope -eq 'Yes') { $anyHasSr = $true }
+        }
+        $allActivities = $allActivities | Where-Object { $_ } | Select-Object -Unique
+        if ($anyHasSr) {
+            $patterns += 'P2'
+        } elseif ($allActivities.Count -eq 1 -and $allActivities -contains 'SendEmailNotification') {
+            # P3a (request-driven email) vs P3b (lifecycle-driven email)
+            if ($Mpr.ActionType -match 'Create|Add|Delete|Remove') { $patterns += 'P3b' } else { $patterns += 'P3a' }
+        } elseif ($allActivities.Count -gt 0) {
+            $patterns += 'P3'
+        }
+    }
+
+    # Set transition
+    if ($Mpr.MPRType -eq 'SetTransition') {
+        $patterns += 'P7'
+    }
+
+    # Permission grant (only adds a P1 subpattern when no other patterns apply)
+    $isGrantOnly = ($Mpr.GrantRight -match 'True') -and (-not $Mpr.ActionWorkflows) -and (-not $Mpr.AuthorizationWorkflows) -and (-not $Mpr.AuthenticationWorkflows) -and ($Mpr.MPRType -eq 'Request')
+    if ($isGrantOnly) {
+        $params = ($Mpr.ActionParameters -join ' ')
+        $dn = $Mpr.DisplayName
+        # P1a admin delegation: requestor set name suggests admin/operator scope
+        # P1b user self-service: principal set looks self-referential or "Owner"; target attrs are self-editable
+        # P1c group owner/membership: target attrs are member|owner; resource set type is Group
+        # P1d custom attribute: action params include custom-prefixed attr names
+        # P1e service/sync account
+        $subpattern = 'P1a'   # default to admin delegation
+        if ($dn -match 'Self|Own|Profile' -or $params -match '\bsamAccount|mail|displayName|preferredLanguage|telephoneNumber\b' -and $dn -match 'User') { $subpattern = 'P1b' }
+        elseif ($params -match '\b(member|owner|displayedOwner|MembersAddedByUser|MembersRemovedByUser)\b' -or $dn -match 'Group|Membership|Owner') { $subpattern = 'P1c' }
+        elseif ($params -match '\b(msc|cust|usr|ext|x|ad|hr)[A-Z]' ) { $subpattern = 'P1d' }
+        elseif ($dn -match 'Sync|Service|System|Built-in|MIM' ) { $subpattern = 'P1e' }
+        $patterns += $subpattern
+    }
+
+    # Request MPR with no grants and no workflows
+    if ($Mpr.MPRType -eq 'Request' -and -not $isGrantOnly -and $patterns.Count -eq 0) { $patterns += 'P9' }
+
+    # Always tag P8 if target object type is non-standard
+    if ($script:_currentMprTargetKind -and $script:_currentMprTargetKind -notin @('Person','User','Group','Device','Application','ServicePrincipal','Contact')) {
+        $patterns += 'P8'
+    }
+
+    if ($patterns.Count -eq 0) { $patterns += 'P9' }
+    return @($patterns | Select-Object -Unique)
+}
+
+# Convert pattern IDs to friendly names
+$script:PatternNames = @{
+    'P0' = 'Disabled (Retire)'
+    'P1a' = 'Permission Grant — Admin Delegation'
+    'P1b' = 'Permission Grant — User Self-Service'
+    'P1c' = 'Permission Grant — Group Owner / Membership'
+    'P1d' = 'Permission Grant — Custom Attributes'
+    'P1e' = 'Permission Grant — Service / Sync Account'
+    'P2' = 'Provisioning via Sync Rule'
+    'P3' = 'Attribute Update via Workflow'
+    'P3a' = 'Request-driven Notification'
+    'P3b' = 'Lifecycle-driven Notification'
+    'P4' = 'Notification Only'
+    'P5' = 'Approval / Authorization'
+    'P6a' = 'Authentication Gate — Password / Credential'
+    'P6b' = 'Authentication Gate — Generic'
+    'P7' = 'Set Transition'
+    'P8' = 'Custom Object CRUD'
+    'P9' = 'Manual Review / Likely Retire'
+}
+
+# Build a resolved narrative paragraph describing what this MPR + its components do today in MIM
+function Build-MprNarrative {
+    param($A)   # MprAnalysis
+    $m = $A.Mpr
+    $sb = [System.Text.StringBuilder]::new()
+
+    # Sentence 1 — actors + target + action
+    $principalDesc = if ($A.PrincipalSetObj) { "members of the '$($A.PrincipalSetObj.DisplayName)' set" + $(if($A.PrincipalSetObj.Filter){" (filter: $((($A.PrincipalSetObj.Filter -replace '<[^>]+>','').Trim()).Substring(0,[Math]::Min(140,($A.PrincipalSetObj.Filter -replace '<[^>]+>','').Trim().Length)))…)"}else{''}) } else { "any requestor" }
+    $resourceDesc = if ($A.ResourceCurrentSetObj) { "resources matching '$($A.ResourceCurrentSetObj.DisplayName)'" + $(if($A.ResourceCurrentSetObj.Filter){" (filter: $((($A.ResourceCurrentSetObj.Filter -replace '<[^>]+>','').Trim()).Substring(0,[Math]::Min(140,($A.ResourceCurrentSetObj.Filter -replace '<[^>]+>','').Trim().Length)))…)"}else{''}) } else { "any resource" }
+    $actionVerb = switch -Regex ($m.ActionType) {
+        'Create' { 'create' }; 'Modify' { 'modify' }; 'Delete' { 'delete' }; 'Read' { 'read' }
+        'Add' { 'add' }; 'Remove' { 'remove' }; '\*' { 'perform any operation on' }
+        default { "$($m.ActionType.ToLower())" }
+    }
+    [void]$sb.Append("When $principalDesc submit a request to $actionVerb $resourceDesc, MIM evaluates this Management Policy Rule. ")
+
+    # Sentence 2 — grant
+    if ($m.GrantRight -match 'True') {
+        if ($m.ActionParameters) {
+            [void]$sb.Append("Because GrantRight is true on attributes [$($m.ActionParameters -replace '\|',', ')], the requestor is permitted to set these values. ")
+        } else {
+            [void]$sb.Append("Because GrantRight is true, the requestor is permitted to perform the operation. ")
+        }
     } elseif ($m.MPRType -eq 'Request') {
-        $hasActionWf = [bool]$m.ActionWorkflows
-        $hasAuthZWf = [bool]$m.AuthorizationWorkflows
-        $hasAuthNWf = [bool]$m.AuthenticationWorkflows
-        $grants = $m.GrantRight -match 'True'
-        if ($grants -and -not $hasActionWf -and -not $hasAuthZWf -and -not $hasAuthNWf) {
-            # Resolve the actual set filters for precise scoping guidance
-            $resSetCtx = Resolve-SetContext $m.ResourceCurrentSet
-            $prinSetCtx = Resolve-SetContext $m.PrincipalSet
-            $auScopeRule = if ($resSetCtx -and $resSetCtx.Attributes) { "Dynamic AU membership rule based on: $($resSetCtx.Attributes). Example: (user.$($resSetCtx.Attributes.Split(',')[0].Trim()) -eq ""value"")." } elseif ($resSetCtx -and $resSetCtx.Filter) { "Translate Set filter to AU dynamic rule: $($resSetCtx.FilterReadable.Substring(0,[Math]::Min(100,$resSetCtx.FilterReadable.Length)))" } else { '' }
-            $rec = 'Entra Portal + Administrative Units for scoped permissions'
-            $just = "Grants $($m.ActionParameters) to '$principalSetName' on '$resourceSetName'. Use AU-scoped roles."
-            $conf = 'Partial Equivalent'
-            $fullRec = New-FullRec -Title 'Configure Administrative Units + Scoped Roles' -Description $mprDesc -Steps @(
-                "1. CURRENT STATE: Requestors in '$principalSetName' can $($m.ActionType) attributes [$($m.ActionParameters)] on resources in '$resourceSetName'.",
-                "2. CREATE ADMINISTRATIVE UNIT: Name it to match the resource scope '$resourceSetName'.",
-                $(if($auScopeRule) { "   - $auScopeRule" } else { "   - Populate with users/groups matching '$resourceSetName'." }),
-                $(if($resSetCtx -and $resSetCtx.MembershipType -eq 'Criteria') { "   - Use Dynamic membership (the original Set is criteria-based)." } else { "   - Use Assigned membership (the original Set is manual/static)." }),
-                "3. ASSIGN SCOPED ROLES at AU level:",
-                "   - Role: User Administrator or Groups Administrator (scoped to the AU).",
-                "   - Assignees: Members of '$principalSetName'$(if($prinSetCtx -and $prinSetCtx.Filter) { " (Set filter: $($prinSetCtx.FilterReadable.Substring(0,[Math]::Min(80,$prinSetCtx.FilterReadable.Length))))" } else { '' }).",
-                "4. ATTRIBUTE PERMISSIONS: The MPR grants access to: $($m.ActionParameters).",
-                '   - For standard Entra properties: the scoped role provides CRUD access within the AU.',
-                '   - For custom attributes: use Custom Security Attributes with Attribute Assignment Administrator role scoped to the AU.',
-                '5. For group self-service scenarios: enable MyGroups portal and Group Management policy (owners manage their own group members).'
-            ) -Details @(
-                "Resource Set: '$resourceSetName'$(if($resSetCtx -and $resSetCtx.Filter) { " — Filter: $($resSetCtx.FilterReadable)" } else { '' }).",
-                "Principal Set: '$principalSetName'$(if($prinSetCtx -and $prinSetCtx.Filter) { " — Filter: $($prinSetCtx.FilterReadable)" } else { '' }).",
-                "Granted attributes: $($m.ActionParameters). Action type: $($m.ActionType).",
-                'AU dynamic membership rules support user.department, user.companyName, user.country, extension attributes, etc.',
-                'If the source of authority for groups is on-premises AD, plan to flip to Entra cloud mastery before enabling self-service.'
-            ) -Template 'AU'
-        } elseif ($hasActionWf) {
-            $wfGuids = ($m.ActionWorkflows -split '\|') | ForEach-Object { $_.Trim() -replace 'urn:uuid:','' }
-            $hasSR = $false; $srWfName = ''; $wfActivities = @()
-            foreach ($wg in $wfGuids) {
-                $wfObj = $customWfs | Where-Object { $_.ObjectGuid -eq $wg } | Select-Object -First 1
-                if ($wfObj) {
-                    $wfActivities += $wfObj.Activities
-                    if ($wfObj.HasSyncRuleScope -eq 'Yes') { $hasSR = $true; $srWfName = $wfObj.DisplayName }
+        [void]$sb.Append("This rule does not itself grant the permission — it gates an already-permitted request through workflows. ")
+    }
+
+    # Sentence 3 — AuthN gate
+    if ($A.RelWfs.AuthN.Count -gt 0) {
+        $names = ($A.RelWfs.AuthN | ForEach-Object { "'$($_.DisplayName)'" }) -join ', '
+        [void]$sb.Append("Before the request proceeds, MIM challenges the requestor with the authentication workflow $names (e.g., security questions, OTP, or password re-prompt). ")
+    }
+
+    # Sentence 4 — AuthZ approval
+    if ($A.RelWfs.AuthZ.Count -gt 0) {
+        $names = ($A.RelWfs.AuthZ | ForEach-Object { "'$($_.DisplayName)'" }) -join ', '
+        [void]$sb.Append("The request requires approval through workflow(s) $names; approvers (typically the manager or a designated group) must accept before the action runs. ")
+    }
+
+    # Sentence 5 — Action WF chain
+    if ($A.RelWfs.Action.Count -gt 0) {
+        $wfNames = ($A.RelWfs.Action | ForEach-Object { "'$($_.DisplayName)'" }) -join ', '
+        [void]$sb.Append("Upon successful authorization MIM executes action workflow(s) $wfNames. ")
+        $allActs = @()
+        foreach ($w in $A.RelWfs.Action) { if ($w.Activities) { $allActs += ($w.Activities -split ',\s*') } }
+        $allActs = $allActs | Where-Object { $_ } | Select-Object -Unique
+        if ($allActs.Count -gt 0) {
+            $actDescriptions = @()
+            foreach ($a in $allActs) {
+                switch ($a) {
+                    'GenerateUniqueValue' { $actDescriptions += "generates a unique value (e.g., account name) from inputs" }
+                    'UpdateResources' { $actDescriptions += "writes attribute values back to the target object" }
+                    'CreateResource' { $actDescriptions += "creates a new resource" }
+                    'DeleteResources' { $actDescriptions += "deletes the target resource" }
+                    'SendEmailNotification' { $actDescriptions += "sends an email notification" }
+                    'RunPowerShellScript' { $actDescriptions += "executes an embedded PowerShell script" }
+                    'AddToSyncRuleScope' { $actDescriptions += "adds the user to a Synchronization Rule scope, which triggers provisioning to the connected system" }
+                    'RequestApproval' { $actDescriptions += "requests approval" }
+                    'FunctionActivity' { $actDescriptions += "evaluates a MIMWAL function expression" }
+                    default { $actDescriptions += "performs '$a'" }
                 }
             }
-            $wfActivitiesSummary = ($wfActivities | Where-Object {$_}) -join ', '
-            # Check if this MPR targets custom object types (not User/Group)
-            $targetObjType = ''
-            if ($resourceSetName -and $resourceSetName -notmatch 'Person|User|Group|All') { $targetObjType = $resourceSetName }
-            
-            if ($targetObjType -and $m.ActionType -match 'Create|Modify|Delete') {
-                # Custom object CRUD from Request MPR → custom external UI
-                $rec = 'Custom External UI (Power Apps / Web App) + External Repository'
-                $just = "Request MPR manages custom objects ('$targetObjType'). Requires custom UI for CRUD operations."
-                $conf = 'No Native Equivalent'
-                $fullRec = New-FullRec -Title 'Build Custom UI for External Object Management' -Description $mprDesc -Steps @(
-                    "1. This MPR allows requestors ('$principalSetName') to $($m.ActionType) custom objects in '$targetObjType' via MIM Portal.",
-                    '2. Since Entra ID does not support custom object types, build a custom user interface:',
-                    '   - Option A: Power Apps canvas app connected to Dataverse or Azure SQL.',
-                    '   - Option B: Custom web application (React/Blazor) with Azure AD authentication.',
-                    '3. Store the custom object data in an external repository (Cosmos DB, Azure SQL, or Dataverse).',
-                    '4. Implement RBAC in the custom UI to replicate the MIM permission model (who can create/update/delete).',
-                    '5. If approval was needed, integrate with Power Automate Approvals or Access Package request flows.',
-                    '6. For audit trail, implement logging to Azure Monitor or Log Analytics.'
-                ) -Details @(
-                    'Power Apps + Dataverse provides the fastest path for CRUD forms with built-in RBAC.',
-                    'If workflows triggered provisioning to other systems, add Power Automate flows behind the UI.',
-                    'Consider using Entitlement Management catalogs to organize access to the custom application.'
-                ) -Template 'CustomUI'
-            } elseif ($hasSR) {
-                $rec = 'Lifecycle Workflow + Access Package (provisioning)'
-                $just = 'WF adds Sync Rule to scope. Map to LCW + Access Package assignment.'
-                $conf = 'Partial Equivalent'
-                $actionType = $m.ActionType
-                $lcwTemplate = switch -Regex ($actionType) { 'Create|Add' { 'Joiner' } 'Delete|Remove' { 'Leaver' } default { 'Mover' } }
-                # Resolve the Sync Rule details from the workflow
-                $srDetails = @()
-                foreach ($wg in $wfGuids) {
-                    $wfObj = $customWfs | Where-Object { $_.ObjectGuid -eq $wg } | Select-Object -First 1
-                    if ($wfObj -and $wfObj.HasSyncRuleScope -eq 'Yes') {
-                        $srCtx = Resolve-SyncRuleContext $wfObj
-                        if ($srCtx) { $srDetails += $srCtx }
-                    }
-                }
-                $srContextText = if ($srDetails.Count -gt 0) {
-                    ($srDetails | ForEach-Object { "SR '$($_.Name)' provisions $($_.Direction) to '$($_.ConnectedSystem)' (object type: $($_.ConnectedObjectType))" }) -join '; '
-                } else { "Sync Rule '$srWfName' (details not resolved)" }
-                # Resolve the resource set filter to suggest execution condition
-                $resSetCtx = Resolve-SetContext $m.ResourceCurrentSet
-                $executionCondition = if ($resSetCtx -and $resSetCtx.Attributes) {
-                    "Execution condition from resource Set '$($resSetCtx.Name)' (filter attributes: $($resSetCtx.Attributes)). Translate to LCW scope rule, e.g.: (user.$($resSetCtx.Attributes.Split(',')[0].Trim()) -eq ""value"")."
-                } elseif ($resSetCtx -and $resSetCtx.Filter) {
-                    "Execution condition from Set '$($resSetCtx.Name)' filter: $($resSetCtx.FilterReadable.Substring(0,[Math]::Min(120,$resSetCtx.FilterReadable.Length)))."
-                } else { "Scope to users matching the original resource Set '$resourceSetName'." }
-                $fullRec = New-FullRec -Title "Configure Lifecycle Workflow ($lcwTemplate) + Access Package" -Description $mprDesc -Steps @(
-                    "1. CURRENT STATE: Requestors in '$principalSetName' trigger $actionType on resources in '$resourceSetName'. Workflow '$srWfName' adds Sync Rule(s) to user scope, causing provisioning.",
-                    "2. PROVISIONING TARGET: $srContextText",
-                    "3. CREATE ACCESS PACKAGE: In Entra ID Governance > Entitlement Management, create an Access Package containing the target app/resource that the Sync Rule was provisioning to (see target above).",
-                    "4. CREATE LIFECYCLE WORKFLOW ($lcwTemplate template):",
-                    "   - Trigger: For Joiner use 'employeeHireDate'. For Leaver use 'employeeLeaveDateTime'. For Mover use attribute change.",
-                    "   - $executionCondition",
-                    '   - Task: "Request user access package assignment" (accessPackageId = the package from step 3).',
-                    "5. ACCESS PACKAGE POLICY: Configure auto-assignment policy with rule matching the resource Set criteria (attributes: $($resSetCtx.Attributes)).",
-                    '6. ADDITIONAL TASKS: Generate TAP (for Joiner), Send welcome email, Add to security group, Enable user account.'
-                ) -Details @(
-                    "Original Sync Rule provisioning: $srContextText",
-                    $(if($resSetCtx -and $resSetCtx.Filter) { "Resource Set filter (for auto-assignment rule): $($resSetCtx.FilterReadable)" } else { '' }),
-                    "Principal Set (requestors): '$principalSetName'. Action: $actionType. Attributes: $($m.ActionParameters).",
-                    'Access Package auto-assignment policies evaluate dynamic rules every 24h and auto-assign/remove access.'
-                ) -Template 'LCW-AP'
-            } else {
-                $rec = 'Lifecycle Workflow with custom task extension'
-                $just = "Action WF performs: $wfActivitiesSummary. Map to LCW tasks."
-                $conf = 'Partial Equivalent'
-                $actionType = $m.ActionType
-                $lcwTemplate = switch -Regex ($actionType) { 'Create|Add' { 'Joiner' } 'Delete|Remove' { 'Leaver' } default { 'Mover' } }
-                # Resolve scope from resource set
-                $resSetCtx = Resolve-SetContext $m.ResourceCurrentSet
-                $scopeText = if ($resSetCtx -and $resSetCtx.Filter) {
-                    "Scope (from Set '$($resSetCtx.Name)'): $($resSetCtx.FilterReadable.Substring(0,[Math]::Min(150,$resSetCtx.FilterReadable.Length)))"
-                } elseif ($resourceSetName) { "Target scope: '$resourceSetName'" } else { '' }
-                $triggerText = switch -Regex ($actionType) {
-                    'Create|Add' { "Trigger: employeeHireDate-based (Joiner). Fires when new user matching scope is created." }
-                    'Delete|Remove' { "Trigger: employeeLeaveDateTime-based (Leaver). Fires on last working day." }
-                    default { "Trigger: Attribute change event. Use execution condition to scope to users in '$resourceSetName'." }
-                }
-                $fullRec = New-FullRec -Title "Configure Lifecycle Workflow ($lcwTemplate) with Custom Task Extension" -Description $mprDesc -Steps @(
-                    "1. CURRENT STATE: MPR '$($m.DisplayName)' — Requestors: '$principalSetName', Target: '$resourceSetName', Action: $actionType. $scopeText",
-                    "2. $triggerText",
-                    "3. The linked workflow(s) perform: $wfActivitiesSummary. Map each activity to a LCW task:",
-                    '   - UpdateResources → LCW custom task extension (Logic App with Graph API PATCH)',
-                    '   - SendEmailNotification → LCW built-in "Send email" task',
-                    '   - FunctionActivity → LCW custom task extension (Logic App implementing the function logic)',
-                    '   - CreateResource → LCW "Request access package assignment" or custom task extension',
-                    '4. For each custom task extension, create a Logic App: HTTP trigger > business logic > HTTP response.',
-                    '5. Register Logic Apps as Custom Task Extensions in Entra ID Governance > Lifecycle Workflows.',
-                    $(if($m.ActionParameters){"6. ATTRIBUTES AFFECTED: $($m.ActionParameters). Ensure Logic App PATCH calls include these properties."}else{'6. Test the full chain: LCW trigger > task execution > verify outcome.'})
-                ) -Details @(
-                    "Requestor scope: '$principalSetName'. Resource scope: '$resourceSetName'. Action type: $actionType.",
-                    $(if($resSetCtx -and $resSetCtx.Filter) { "Resource Set filter: $($resSetCtx.FilterReadable)" } else { '' }),
-                    'Built-in LCW tasks: Send email, Generate TAP, Add/Remove user from groups, Enable/Disable account, Delete user, Run custom task extension.',
-                    "Workflow activities: $wfActivitiesSummary. Attributes: $($m.ActionParameters)."
-                ) -Template 'LCW'
-            }
-        } elseif ($hasAuthZWf) {
-            $rec = 'Entitlement Management / Access Packages with approval'
-            $just = 'Authorization WF = approval. Map to Access Package approval policies.'
-            $conf = 'Direct Equivalent'
-            # Resolve sets for precise configuration
-            $resSetCtx = Resolve-SetContext $m.ResourceCurrentSet
-            $prinSetCtx = Resolve-SetContext $m.PrincipalSet
-            $authzWfNames = ($m.AuthorizationWorkflows -split '\|') | ForEach-Object { $g = $_.Trim() -replace 'urn:uuid:',''; if ($guidToName.ContainsKey($g)) { $guidToName[$g] } else { $g.Substring(0,[Math]::Min(8,$g.Length)) } }
-            $requestorScope = if ($prinSetCtx -and $prinSetCtx.Filter) { "Requestors: '$principalSetName' (filter: $($prinSetCtx.FilterReadable.Substring(0,[Math]::Min(100,$prinSetCtx.FilterReadable.Length)))). Map to 'Specific users/groups' in AP policy." } elseif ($principalSetName -match 'All') { "Requestors: '$principalSetName' — map to 'All members' in AP policy." } else { "Requestors: '$principalSetName'. Map to corresponding Entra group in AP requestor scope." }
-            $fullRec = New-FullRec -Title 'Configure Access Package with Approval Policy' -Description $mprDesc -Steps @(
-                "1. CURRENT STATE: Requestors in '$principalSetName' request $($m.ActionType) on '$resourceSetName'. Approval by: $($authzWfNames -join ', ').",
-                '2. CREATE ACCESS PACKAGE in Entra ID Governance > Entitlement Management:',
-                "   - Resource roles: Groups, apps, or SharePoint sites matching '$resourceSetName'$(if($resSetCtx -and $resSetCtx.Filter) { " (filter: $($resSetCtx.FilterReadable.Substring(0,[Math]::Min(80,$resSetCtx.FilterReadable.Length))))" } else { '' }).",
-                '3. CREATE ASSIGNMENT POLICY with approval:',
-                "   - Stage 1 approver: $(($authzWfNames | ForEach-Object { $_ }) -join ', '). If these WFs use ManagerApproval, set approver to 'Requestor''s manager'. If they use specific users/groups, set those as the AP approver.",
-                '   - Stage 2 (optional): Escalation approver or secondary approval.',
-                '   - Requestor justification: Required (mirrors MIM reason field).',
-                '   - Request expiration: Set to match MIM timeout (default 14 days).',
-                "4. REQUESTOR SCOPE: $requestorScope",
-                "5. ACCESS REVIEWS: Enable periodic review (quarterly) with auto-removal on denial. Reviewers: resource owners or managers.",
-                '6. LIFECYCLE: Set expiration for time-bound access if the MIM grant was temporary.'
-            ) -Details @(
-                "Authorization workflow(s): $($authzWfNames -join ', '). These contain the approval logic to replicate.",
-                "Resource Set: '$resourceSetName'$(if($resSetCtx -and $resSetCtx.Filter) { " — Filter: $($resSetCtx.FilterReadable)" } else { '' }).",
-                "Principal Set: '$principalSetName'$(if($prinSetCtx -and $prinSetCtx.Filter) { " — Filter: $($prinSetCtx.FilterReadable)" } else { '' }).",
-                "Granted attributes/action: $($m.ActionType) — $($m.ActionParameters).",
-                'Multi-stage approval: Stage 1 = resource owner, Stage 2 = manager or security team.',
-                'Auto-assignment policies can replace Set Transition MPRs that auto-granted access based on attributes.'
-            ) -Template 'AP'
-        } elseif ($hasAuthNWf) {
-            $rec = 'Conditional Access + Authentication Methods'
-            $just = 'Authentication gate maps to Entra MFA/SSPR policies.'
-            $conf = 'Direct Equivalent'
-            # Resolve authentication WF names
-            $authNWfNames = @()
-            if ($m.AuthenticationWorkflows) {
-                $authNWfNames = ($m.AuthenticationWorkflows -split '\|') | ForEach-Object { $g = $_.Trim() -replace 'urn:uuid:',''; if ($guidToName.ContainsKey($g)) { $guidToName[$g] } else { $g.Substring(0,[Math]::Min(8,$g.Length)) } }
-            }
-            $prinSetCtx = Resolve-SetContext $m.PrincipalSet
-            $prinScopeText = if ($prinSetCtx -and $prinSetCtx.FilterReadable) { "users matching '$principalSetName' (filter: $($prinSetCtx.FilterReadable.Substring(0,[Math]::Min(120,$prinSetCtx.FilterReadable.Length))))" } else { "users in '$principalSetName'" }
-            $fullRec = New-FullRec -Title 'Configure Conditional Access Policy' -Description $mprDesc -Steps @(
-                "1. CURRENT STATE: MPR '$($m.DisplayName)' requires authentication gate ($($authNWfNames -join ', ')) for $prinScopeText when performing $($m.ActionType) on '$resourceSetName'.",
-                "2. CREATE CONDITIONAL ACCESS POLICY targeting: $prinScopeText.",
-                "3. CONDITIONS: Apply when accessing resources matching '$resourceSetName' (action: $($m.ActionType) on $($m.ActionParameters)).",
-                "4. GRANT CONTROLS: Require MFA or authentication strength. The authentication WF(s) '$($authNWfNames -join ', ')' define the required challenge — map to phishing-resistant MFA if strong auth was required, or standard MFA for basic gates.",
-                '5. AUTHENTICATION METHODS POLICY: Configure allowed methods (FIDO2, Microsoft Authenticator, phone) under Entra ID > Protection > Authentication methods.',
-                "6. $(if($m.ActionType -match 'Password|Reset'){"For password reset gates: Configure SSPR under Entra ID > Protection > Password reset. Set required methods to match the original gate strength from '$($authNWfNames -join ', ')'."}else{"For non-password operations: The CA policy + auth strength replaces the MIM auth gate."})"
-            ) -Details @(
-                "Authentication workflows: $($authNWfNames -join ', '). These define the challenge level.",
-                "Principal scope: $prinScopeText.",
-                'Authentication Strengths allow requiring specific MFA methods (e.g., phishing-resistant only).',
-                'Named locations can replace network-based MIM authentication gates.'
-            ) -Template 'CA'
-        } else {
-            $rec = 'Review needed'
-            $just = 'No workflows or grant. May be read-only or legacy.'
-            $conf = 'Review'
-            $fullRec = New-FullRec -Title 'Manual Review Required' -Description $mprDesc -Steps @("1. MPR '$($m.DisplayName)' has no grants, no workflows, and no clear equivalent pattern.",'2. This may be a read-only policy, a legacy rule, or an MPR that controlled implicit read permissions.','3. Entra ID handles read permissions differently — most directory reads are controlled by tenant-wide settings under Entra ID > User settings.') -Details @("MPR action type: $($m.ActionType). Action params: $($m.ActionParameters). Principal: '$principalSetName'. Resource: '$resourceSetName'. This MPR may be safe to retire if it only controlled read access.") -Template 'Review'
+            [void]$sb.Append("These workflows " + ($actDescriptions -join '; then ') + ". ")
         }
-    } else {
-        # Set Transition MPR — resolve the resource set's actual filter for context
-        $resSetCtx = Resolve-SetContext $m.ResourceCurrentSet
-        # Fallback name from guidToName if Resolve-SetContext returned null (built-in set)
-        $transSetName = if ($resSetCtx) { $resSetCtx.Name } else {
-            $rg = ($m.ResourceCurrentSet -replace 'urn:uuid:','').Trim()
-            if ($rg -and $guidToName.ContainsKey($rg)) { $guidToName[$rg] } else { '(unknown set)' }
+    }
+
+    # Sentence 6 — SR provisioning detail
+    if ($A.RelSyncRules.Count -gt 0) {
+        foreach ($sr in $A.RelSyncRules) {
+            $flowCount = if ($sr.FlowRuleCount) { $sr.FlowRuleCount } else { 0 }
+            $sysName = if ($sr.ConnectedSystemName) { $sr.ConnectedSystemName } else { $sr.ConnectedSystem }
+            $dirLabel = if ($sr.DirectionLabel) { $sr.DirectionLabel } elseif ($sr.Direction -eq '0') { 'Inbound' } elseif ($sr.Direction -eq '1') { 'Outbound' } else { 'Bidirectional' }
+            [void]$sb.Append("Sync Rule '$($sr.DisplayName)' then provisions the user $($dirLabel.ToLower()) to '$sysName' as object type '$($sr.ConnectedObjectType)' with $flowCount attribute flow mapping(s). ")
         }
-        $setFilterInfo = if ($resSetCtx -and $resSetCtx.Filter) { "The transition Set '$transSetName' uses filter: $($resSetCtx.FilterReadable). Membership type: $($resSetCtx.MembershipType)." } elseif ($resSetCtx) { "The transition Set '$transSetName' (Membership: $($resSetCtx.MembershipType))." } else { "Transition Set: '$transSetName'." }
-        $triggerAttrs = if ($resSetCtx -and $resSetCtx.Attributes) { $resSetCtx.Attributes } else { '' }
-        $hasActionWf = [bool]$m.ActionWorkflows
-        if ($hasActionWf) {
-            $rec = 'Lifecycle Workflow (event-driven)'
-            $conf = 'Partial Equivalent'
-            $wfGuids = ($m.ActionWorkflows -split '\|') | ForEach-Object { $_.Trim() -replace 'urn:uuid:','' }
-            $wfActivities = @(); $wfNames = @(); $wfSyncRules = @()
-            foreach ($wg in $wfGuids) {
-                $wfObj = $customWfs | Where-Object { $_.ObjectGuid -eq $wg } | Select-Object -First 1
-                if ($wfObj) { 
-                    $wfActivities += $wfObj.Activities; $wfNames += $wfObj.DisplayName
-                    $srCtx = Resolve-SyncRuleContext $wfObj
-                    if ($srCtx) { $wfSyncRules += $srCtx }
+    }
+
+    return $sb.ToString().Trim()
+}
+
+
+# --- MPR recommendation composer ---
+
+# ---------- 6.B — MPR Recommendation Composer ----------
+
+function New-MprRecommendation {
+    param($A)   # MprAnalysis with .Mpr, .Patterns, .RelWfs, .RelSyncRules, .PrincipalSetObj, .ResourceCurrentSetObj, .Narrative, .TargetObjectKind
+    $m = $A.Mpr
+    $primary = $A.Patterns[0]
+    $patternName = $script:PatternNames[$primary]
+    $patternsLabel = ($A.Patterns | ForEach-Object { $script:PatternNames[$_] }) -join ' + '
+
+    $resName = if ($A.ResourceCurrentSetObj) { $A.ResourceCurrentSetObj.DisplayName } else { '(unknown resource scope)' }
+    $prinName = if ($A.PrincipalSetObj) { $A.PrincipalSetObj.DisplayName } else { '(any requestor)' }
+    $resFilter = if ($A.ResourceCurrentSetObj -and $A.ResourceCurrentSetObj.Filter) { ($A.ResourceCurrentSetObj.Filter -replace '<[^>]+>','').Trim() } else { '' }
+    $prinFilter = if ($A.PrincipalSetObj -and $A.PrincipalSetObj.Filter) { ($A.PrincipalSetObj.Filter -replace '<[^>]+>','').Trim() } else { '' }
+    $resFilterShort = if ($resFilter) { $resFilter.Substring(0,[Math]::Min(160,$resFilter.Length)) } else { '' }
+    $prinFilterShort = if ($prinFilter) { $prinFilter.Substring(0,[Math]::Min(160,$prinFilter.Length)) } else { '' }
+
+    $shortRec = ''; $shortJust = ''; $fullRec = $null; $feas = $null
+
+    switch -Regex ($primary) {
+        '^P0$' {
+            $shortRec = 'Retire (MPR disabled)'
+            $shortJust = 'MPR is disabled — no Entra equivalent required.'
+            $feas = Test-EntraFeasibility -TemplateId 'Retire' -Context @{}
+            $fullRec = New-FullRec -Title 'Retire Disabled MPR' -Description $A.Narrative -Template 'Retire' -Steps @(
+                "1. The MPR '$($m.DisplayName)' is disabled in MIM. Confirm with stakeholders that the policy is intentionally inactive and no scheduled re-enable is planned.",
+                "2. Document the original purpose (Action: $($m.ActionType); Resource scope: '$resName'; Principal scope: '$prinName') in your decommission log.",
+                "3. Do NOT migrate this MPR to Entra. Remove from MIM configuration during decommission."
+            ) -Details @("Action: $($m.ActionType). Granted attributes (if any): $($m.ActionParameters).") -Limitations @()
+            return @{ Short=$shortRec; Just=$shortJust; Conf='N/A'; FullRec=$fullRec; Feasibility=$feas }
+        }
+
+        '^P1a$' {
+            $shortRec = "Administrative Unit + scoped role (delegation)"
+            $shortJust = "Permission-grant MPR with no workflows. Resource scope '$resName' → AU; principal scope '$prinName' → role assignees."
+            $feas = Test-EntraFeasibility -TemplateId 'AU-ScopedRole' -Context @{ TargetObjectType=$A.TargetObjectKind; AttributeLevelGrant=[bool]$m.ActionParameters; BuiltInAttributesOnly=$true }
+            $fullRec = New-FullRec -Title 'Administrative Unit + Scoped Role' -Description $A.Narrative -Template 'AU-ScopedRole' -Steps @(
+                "1. CREATE ADMINISTRATIVE UNIT in Entra ID > Roles & admins > Administrative units. Name suggestion: 'AU-$resName'.",
+                $(if ($A.ResourceCurrentSetObj -and $A.ResourceCurrentSetObj.MembershipType -eq 'Criteria-based') { "2. Use DYNAMIC membership. Translate the Set XPath '$resFilterShort' to an Entra rule (e.g., user.department -eq 'HR' or user.extensionAttribute1 -eq 'Value')." } else { "2. Use ASSIGNED membership. Add the same users/groups that match the MIM Set '$resName'." }),
+                "3. ASSIGN scoped role at this AU scope:",
+                "   - Role: $(if($A.TargetObjectKind -eq 'Group'){'Groups Administrator'}else{'User Administrator'}) (or a more restrictive role such as 'Helpdesk Administrator' if only password reset is required).",
+                "   - Assignees: members of the principal scope ('$prinName'$(if($prinFilterShort){" — filter: $prinFilterShort"}else{''})). Create a Security Group containing these members and assign the role to that group.",
+                $(if ($m.ActionParameters) { "4. ATTRIBUTE PERMISSIONS — MIM granted [$($m.ActionParameters -replace '\|',', ')]. The scoped role grants those write permissions for built-in Entra attributes. For attributes NOT covered by the role, use Custom Security Attributes (see P1d pattern)." } else { "4. The role provides full attribute write within the AU scope; no per-attribute restriction is needed." })
+            ) -Details @(
+                "Principal Set: '$prinName' (filter: $prinFilter).",
+                "Resource Set: '$resName' (filter: $resFilter).",
+                "Granted attributes: $($m.ActionParameters). Action: $($m.ActionType)."
+            ) -Limitations $feas.Limitations
+        }
+
+        '^P1b$' {
+            $shortRec = 'Entra User Settings (self-service) + Authenticator profile editing'
+            $shortJust = "Self-service grant on user's own profile. Use Entra User Settings policy + Entra ID profile editing."
+            $feas = Test-EntraFeasibility -TemplateId 'AU-ScopedRole' -Context @{ AttributeLevelGrant=$true; BuiltInAttributesOnly=$true }
+            $feas.Limitations += "Entra User Settings policy controls only a fixed subset of properties (e.g., name, phone, photo). For other attributes a custom Power App is required."
+            $fullRec = New-FullRec -Title 'Self-Service Profile Editing' -Description $A.Narrative -Template 'SelfService' -Steps @(
+                "1. The MPR '$($m.DisplayName)' lets users edit their own attributes [$($m.ActionParameters)]. In Entra, self-service editing is configured tenant-wide.",
+                "2. ENTRA SETTINGS: Entra admin center > Users > User settings > 'Users can ... (manage their profile photo, phone, etc.)' — toggle on the supported properties.",
+                "3. For attributes NOT covered by built-in self-service (e.g., custom or department-restricted attrs):",
+                "   - Build a Power Apps canvas app with a 'My Profile' form bound to the user's record via Graph API.",
+                "   - Use a Power Automate flow with the user's delegated context to PATCH /me with the form values.",
+                "4. SCOPING: The MIM principal '$prinName' (filter: $prinFilterShort) determines who is granted. In Entra, the Power App can be assigned to a security group with the same membership."
+            ) -Details @("Granted attributes: $($m.ActionParameters).", "Filter on principal: $prinFilter") -Limitations $feas.Limitations
+        }
+
+        '^P1c$' {
+            $shortRec = "MyGroups self-service + Group Owners (cloud-mastered groups)"
+            $shortJust = "Permission to manage group ownership/membership. Map to MyGroups + Group Owners policy."
+            $feas = Test-EntraFeasibility -TemplateId 'MyGroups' -Context @{ GroupSourceOfAuthority='Cloud' }
+            $fullRec = New-FullRec -Title 'MyGroups Self-Service Group Management' -Description $A.Narrative -Template 'MyGroups' -Steps @(
+                "1. The MPR '$($m.DisplayName)' lets '$prinName' manage group $($m.ActionParameters) on '$resName'.",
+                "2. SET GROUP OWNERS: For each group in scope, set the owner to the principal user/group from MIM. In Entra, owners can natively add/remove members and modify owned-group attributes.",
+                "3. ENABLE MyGroups: Entra admin > Groups > General > Self-service group management > 'Owners can manage group membership requests in the Access panel' = Yes.",
+                "4. IF the group's source of authority is on-premises AD: PLAN a Source-of-Authority flip (or create a new cloud-only group) before enabling self-service; AD-mastered groups cannot be edited from Entra.",
+                "5. For dynamic group membership: convert to Entra Dynamic Groups using user attributes (set rules based on the same MIM criteria)."
+            ) -Details @("Granted: $($m.ActionParameters). Resource scope: $resName.") -Limitations $feas.Limitations
+        }
+
+        '^P1d$' {
+            $shortRec = 'Custom Security Attributes + Attribute Assignment Administrator (scoped)'
+            $shortJust = "Permission-grant on custom attribute. Use CSA with scoped attribute assignment role."
+            $feas = Test-EntraFeasibility -TemplateId 'CSA' -Context @{ TargetObjectType=$A.TargetObjectKind; DataType='String' }
+            $fullRec = New-FullRec -Title 'Custom Security Attributes (RBAC)' -Description $A.Narrative -Template 'CSA' -Steps @(
+                "1. The MPR '$($m.DisplayName)' allows '$prinName' to set custom attributes [$($m.ActionParameters)] on '$resName'.",
+                "2. CREATE ATTRIBUTE SET: Entra admin > Custom security attributes > Add an attribute set (group attributes by domain, e.g., 'HR-Custom').",
+                "3. ADD each MIM attribute [$($m.ActionParameters -replace '\|',', ')] as a CSA attribute (data type: String / Integer / Boolean). For DateTime values, store as ISO 8601 String.",
+                "4. ASSIGN 'Attribute Assignment Administrator' role at the ATTRIBUTE SET scope to the principal users/group ('$prinName'). They can then read/write only those attributes.",
+                "5. SET VALUES: Via Graph API (PATCH /users/{id} with customSecurityAttributes payload) or via the Entra portal user blade."
+            ) -Details @(
+                "Principal Set: '$prinName'. Granted attrs: $($m.ActionParameters).",
+                "CSA limits: max 500 sets × 500 attrs; supported on User and Service Principal only; data types String/Integer/Boolean."
+            ) -Limitations $feas.Limitations
+        }
+
+        '^P1e$' {
+            $shortRec = 'App permissions for service principals / retire with MIM'
+            $shortJust = "Permission grant on service/system account. Map to app permissions or retire with MIM."
+            $feas = @{ Feasibility='Partial'; Limitations=@("Service-account style MPRs often don't have a clean Entra equivalent — most are internal to MIM Sync."); Adjustments=@() }
+            $fullRec = New-FullRec -Title 'Service / Sync Account Permissions' -Description $A.Narrative -Template 'ServiceAccount' -Steps @(
+                "1. The MPR '$($m.DisplayName)' grants service-account style permissions ([$($m.ActionParameters)]) used internally by MIM (sync engine, MA service account, etc.).",
+                "2. Most of these permissions become unnecessary when MIM is decommissioned. Verify:",
+                "   - Is this permission still needed AFTER MIM is gone? (likely no)",
+                "3. If a downstream integration still needs equivalent permissions in Entra, grant the equivalent via app permissions (Graph API role) to a service principal.",
+                "4. Document and retire."
+            ) -Details @("Principal: $prinName. Granted: $($m.ActionParameters).") -Limitations $feas.Limitations
+        }
+
+        '^P2$' {
+            # Provisioning via Sync Rule — recommend LCW + Access Package OR Enterprise App provisioning
+            $srSummaries = @()
+            foreach ($sr in $A.RelSyncRules) {
+                $sysName = if ($sr.ConnectedSystemName) { $sr.ConnectedSystemName } else { $sr.ConnectedSystem }
+                $dir = if ($sr.DirectionLabel) { $sr.DirectionLabel } else { $sr.Direction }
+                $srSummaries += "'$($sr.DisplayName)' → $dir to '$sysName' ($($sr.ConnectedObjectType))"
+            }
+            $srSummary = if ($srSummaries.Count -gt 0) { $srSummaries -join '; ' } else { '(no SR resolved from workflow XOML)' }
+            $sysName0 = if ($A.RelSyncRules.Count -gt 0 -and $A.RelSyncRules[0].ConnectedSystemName) { $A.RelSyncRules[0].ConnectedSystemName } else { 'the target system' }
+            $lcwTemplate = switch -Regex ($m.ActionType) { 'Create|Add' { 'Joiner' } 'Delete|Remove' { 'Leaver' } default { 'Mover' } }
+            $shortRec = "Lifecycle Workflow ($lcwTemplate) + Access Package for '$sysName0'"
+            $shortJust = "Action WF adds Sync Rule to scope → provisioning to '$sysName0'. Map to LCW $lcwTemplate + Access Package assignment."
+            $feas = Test-EntraFeasibility -TemplateId 'LCW' -Context @{ TargetObjectType=$A.TargetObjectKind; ActionType=$m.ActionType }
+            $fullRec = New-FullRec -Title "Lifecycle Workflow ($lcwTemplate) + Access Package — provisioning to $sysName0" -Description $A.Narrative -Template 'LCW-AP' -Steps @(
+                "1. CURRENT BEHAVIOR: When '$prinName' submits a $($m.ActionType) request on '$resName', the Action WF $(($A.RelWfs.Action | ForEach-Object { "'$($_.DisplayName)'" }) -join ', ') adds Sync Rule(s) ($srSummary) to scope, triggering provisioning.",
+                "2. CREATE ACCESS PACKAGE in Entra ID Governance > Entitlement Management > Access packages:",
+                "   - Name: 'AP-Provision-$sysName0'.",
+                "   - Resource roles: the application or group representing '$sysName0' (e.g., the Enterprise App for the target SaaS, or the Security Group used as access scope).",
+                "3. CREATE LIFECYCLE WORKFLOW ($lcwTemplate template):",
+                "   - Trigger: $(if($lcwTemplate -eq 'Joiner'){'employeeHireDate (Joiner)'}elseif($lcwTemplate -eq 'Leaver'){'employeeLeaveDateTime (Leaver)'}else{'Attribute change (Mover) — scope-in/scope-out on the attribute that drives Set membership'}).",
+                "   - Execution condition: $(if($resFilterShort){"translate '$resFilterShort' to LCW scope expression (e.g., user.department -eq 'HR')"}else{"scope to users matching '$resName'"}).",
+                "   - Task: 'Request user access package assignment' → select the Access Package created in step 2.",
+                "4. ATTRIBUTE FLOW MIGRATION: For each Sync Rule in scope, migrate its attribute mappings to the target Enterprise App's provisioning configuration (Direct mappings for 1:1, Expression mappings for MIMWAL functions). See the linked Sync Rule's detail panel for the full flow table.",
+                "5. ACCESS PACKAGE AUTO-ASSIGNMENT POLICY: Configure auto-assignment with a dynamic rule matching the MIM Set criteria so eligible users automatically get the AP without manual request.",
+                "6. ADDITIONAL TASKS (LCW): Generate TAP (Joiner), send welcome email, add to security groups, enable account."
+            ) -Details @(
+                "Sync Rule details: $srSummary.",
+                "Resource Set: '$resName' (filter: $resFilter).",
+                "Principal Set: '$prinName' (filter: $prinFilter).",
+                "LCW template chosen based on MPR Action: $($m.ActionType) → $lcwTemplate."
+            ) -Limitations $feas.Limitations
+        }
+
+        '^P3$|^P3a$|^P3b$' {
+            $allActs = @()
+            foreach ($w in $A.RelWfs.Action) { if ($w.Activities) { $allActs += ($w.Activities -split ',\s*') } }
+            $allActs = $allActs | Where-Object { $_ } | Select-Object -Unique
+            $actsSummary = $allActs -join ', '
+            $lcwTemplate = switch -Regex ($m.ActionType) { 'Create|Add' { 'Joiner' } 'Delete|Remove' { 'Leaver' } default { 'Mover' } }
+            $shortRec = "Lifecycle Workflow ($lcwTemplate) with custom task extensions for: $actsSummary"
+            $shortJust = "Action WF runs $actsSummary on '$resName'. Replace with LCW + Logic App custom task extensions."
+            $feas = Test-EntraFeasibility -TemplateId 'LCW' -Context @{ TargetObjectType=$A.TargetObjectKind; ActionType=$m.ActionType }
+            $actMappings = @()
+            foreach ($a in $allActs) {
+                switch ($a) {
+                    'UpdateResources' { $actMappings += "'UpdateResources' → LCW custom task extension (Logic App that calls Graph API PATCH /users/{id} with the same attribute writes; attributes affected: [$($m.ActionParameters)])." }
+                    'CreateResource' { $actMappings += "'CreateResource' → LCW built-in 'Add user to group' task OR custom task extension that POSTs to /users via Graph." }
+                    'DeleteResources' { $actMappings += "'DeleteResources' → LCW built-in 'Delete user' task OR custom task extension DELETE /users/{id}." }
+                    'GenerateUniqueValue' { $actMappings += "'GenerateUniqueValue' → use Inbound Provisioning expression SelectUniqueValue(...) at provisioning time; OR generate in Logic App with a uniqueness check loop." }
+                    'SendEmailNotification' { $actMappings += "'SendEmailNotification' → LCW built-in 'Send email' task (templated subject/body) OR Logic App with Office 365 Outlook connector for rich HTML." }
+                    'RunPowerShellScript' { $actMappings += "'RunPowerShellScript' → Azure Automation Runbook called by a Logic App custom task extension. The PS script's detected commands inform the rewrite target (Graph for Entra, Exchange Online cmdlets for mailbox actions, etc.)." }
+                    'FunctionActivity' { $actMappings += "'FunctionActivity' (MIMWAL) → Logic App custom task extension implementing the equivalent expression logic." }
+                    'RequestApproval' { $actMappings += "'RequestApproval' → Access Package approval policy (separate from LCW)." }
+                    default { $actMappings += "'$a' → manual review; map to LCW custom task extension (Logic App)." }
                 }
             }
-            $wfActivitiesSummary = ($wfActivities | Where-Object {$_}) -join ', '
-            $just = "Set transition triggers WF(s): $($wfNames -join ', '). Activities: $wfActivitiesSummary."
-            # Determine the specific LCW trigger based on set filter attributes
-            $triggerGuidance = if ($triggerAttrs) {
-                "The Set filter uses attribute(s): $triggerAttrs. Create a LCW with trigger condition on these attribute(s). Example: if filter uses 'Department', set LCW trigger to `(user.department -eq ""TargetValue"")`."
-            } else {
-                "The Set membership type is '$($resSetCtx.MembershipType)'. For criteria-based sets, translate the XPath filter to a LCW execution condition."
-            }
-            # Build Sync Rule context if available
-            $srSteps = @()
-            if ($wfSyncRules.Count -gt 0) {
-                foreach ($sr in $wfSyncRules) {
-                    $srSteps += "   - Sync Rule '$($sr.Name)': Provisions $($sr.Direction) to '$($sr.ConnectedSystem)' ($($sr.ConnectedObjectType) -> $($sr.MetaverseObjectType)). Replace with Access Package granting the equivalent app role."
-                }
-            }
-            $fullRec = New-FullRec -Title 'Configure Event-Driven Lifecycle Workflow (Mover)' -Description "$mprDesc $setFilterInfo" -Steps (@(
-                "1. CURRENT STATE: This Set Transition MPR fires when users enter/leave the Set '$transSetName'. $setFilterInfo",
-                "2. TRIGGER: $triggerGuidance",
-                '3. Create a Lifecycle Workflow using the Mover template:',
-                "   - Execution condition: Translate the Set filter to Entra expression (attributes: $triggerAttrs).",
-                '   - Category: Mover (fires on attribute change matching the execution condition).',
-                "4. TASKS (from linked workflow(s) '$($wfNames -join "', '")'):"
-            ) + $(if($srSteps.Count -gt 0) { $srSteps } else { @("   - Activities: $wfActivitiesSummary — map each to corresponding LCW task (UpdateResources->Graph PATCH, SendEmail->Email task, etc.)") }) + @(
-                '5. If the workflow performs provisioning (AddToSyncRuleScope), add task: "Request user access package assignment" pointing to an Access Package containing the target app.',
-                '6. Register any custom Logic App tasks as Custom Task Extensions in Entra ID Governance > Lifecycle Workflows > Custom task extensions.'
+            $fullRec = New-FullRec -Title "Lifecycle Workflow ($lcwTemplate) with custom task extensions" -Description $A.Narrative -Template 'LCW' -Steps (@(
+                "1. CURRENT BEHAVIOR: When '$prinName' requests $($m.ActionType) on '$resName', the Action WF runs activities [$actsSummary] that write back attribute values, create resources, send notifications, etc.",
+                "2. CREATE LIFECYCLE WORKFLOW ($lcwTemplate):",
+                "   - Trigger: $(switch -Regex ($m.ActionType) { 'Create|Add' { 'employeeHireDate (Joiner)' } 'Delete|Remove' { 'employeeLeaveDateTime (Leaver)' } default { 'Attribute change — Mover (use scope-in/scope-out based on the attribute that drives Set membership)' } }).",
+                "   - Execution condition: $(if($resFilterShort){"translate Set filter '$resFilterShort' to user.* expression"}else{"scope to users matching '$resName'"}).",
+                "3. MAP EACH MIM WF ACTIVITY TO AN LCW TASK:"
+            ) + ($actMappings | ForEach-Object { "   - $_" }) + @(
+                "4. CUSTOM TASK EXTENSIONS: For each non-built-in activity, create a Logic App with an HTTP trigger that accepts the LCW callback payload, runs the business logic, and returns an HTTP 200. Register the Logic App as a custom task extension under Lifecycle Workflows > Custom task extensions.",
+                "5. TEST CHAIN: Trigger the LCW manually on a test user matching the scope; verify each task completes and the same end state is reached as in MIM."
             )) -Details @(
-                "Set filter (for reference): $(if($resSetCtx){$resSetCtx.FilterReadable}else{'(built-in set — no custom filter)'})",
-                'LCW Mover template supports attribute-based triggers: department, jobTitle, companyName, or any synced extension attribute.',
-                "Linked workflow activities: $wfActivitiesSummary",
-                'If the transition set uses attributes not available as LCW triggers, use a Dynamic Group + Logic App combination: Dynamic Group evaluates the filter, Logic App monitors membership changes via delta query.'
-            ) -Template 'LCW'
-        } else {
-            # Set Transition with NO workflows — scope-only (auto-grant/revoke based on set membership)
-            $rec = 'Dynamic Group or Administrative Unit'
-            $conf = 'Direct Equivalent'
-            $just = if ($resSetCtx -and $resSetCtx.Filter) { "Set filter: $($resSetCtx.FilterReadable.Substring(0,[Math]::Min(80,$resSetCtx.FilterReadable.Length))). Translate to dynamic group rule." } else { "Set '$transSetName' membership translates to dynamic group." }
-            $filterTranslation = if ($triggerAttrs) { "The Set uses attributes: $triggerAttrs. Translate each to the Entra dynamic rule equivalent (e.g., Department -> user.department, AccountName -> user.onPremisesSamAccountName)." } else { 'Translate the XPath filter to dynamic group membership rule syntax.' }
-            $fullRec = New-FullRec -Title 'Replace with Dynamic Security Group' -Description "$mprDesc $setFilterInfo" -Steps @(
-                "1. CURRENT STATE: Set Transition MPR with no workflows — membership in '$transSetName' acts as a scope gate. $setFilterInfo",
-                "2. FILTER TRANSLATION: $filterTranslation",
-                '3. Create a Dynamic Security Group in Entra ID:',
-                "   - Rule syntax: Translate the XPath filter (attributes: $triggerAttrs) to dynamic membership rule.",
-                '   - Example: /Person[Department="Sales" and EmployeeType="FTE"] becomes (user.department -eq "Sales") -and (user.employeeType -eq "FTE")',
-                '4. If this Set was used to scope admin operations, create a Dynamic Administrative Unit instead.',
-                '5. Assign any downstream access or roles to the Dynamic Group (replaces the implicit scope grant).'
+                "Workflow activities: $actsSummary.",
+                "Resource Set filter: $resFilter.",
+                "Granted/affected attrs: $($m.ActionParameters)."
+            ) -Limitations $feas.Limitations
+        }
+
+        '^P4$' {
+            $shortRec = 'LCW built-in "Send email" task'
+            $shortJust = 'Action WF only sends notification. Map to LCW email task or Logic App.'
+            $feas = Test-EntraFeasibility -TemplateId 'LCW' -Context @{ TargetObjectType=$A.TargetObjectKind; ActionType=$m.ActionType }
+            $fullRec = New-FullRec -Title 'LCW Email Notification' -Description $A.Narrative -Template 'LCW-Email' -Steps @(
+                "1. The MPR triggers a notification-only workflow.",
+                "2. In LCW: add 'Send email' task; populate recipient (user, manager, or fixed group) and subject/body from the MIM WF email template.",
+                "3. For rich HTML / branded templates: use a Logic App custom task extension with the Office 365 Outlook 'Send an email (V2)' action.",
+                "4. SCOPE: $(if($resFilterShort){"LCW execution condition $resFilterShort"}else{"users matching '$resName'"})."
+            ) -Details @("Action: $($m.ActionType). Resource: '$resName'.") -Limitations $feas.Limitations
+        }
+
+        '^P5$' {
+            $authzNames = ($A.RelWfs.AuthZ | ForEach-Object { "'$($_.DisplayName)'" }) -join ', '
+            $stages = if ($A.RelWfs.AuthZ.Count -gt 0) { $A.RelWfs.AuthZ.Count } else { 1 }
+            $approvalSubject = "$($m.ActionType) on $($A.TargetObjectKind)"
+            $shortRec = "Access Package approval policy ($stages stage(s)) — approvers from $authzNames"
+            $shortJust = "Authorization WF gates the request with approval. Map to Access Package approval stages."
+            $feas = Test-EntraFeasibility -TemplateId 'AP-Approval' -Context @{ ApprovalStages=$stages; ApprovalSubject=$approvalSubject }
+            $fullRec = New-FullRec -Title 'Access Package with Approval Policy' -Description $A.Narrative -Template 'AP-Approval' -Steps @(
+                "1. CURRENT BEHAVIOR: When '$prinName' requests $($m.ActionType) on '$resName', MIM triggers the authorization workflow(s) $authzNames which collect approvals before the action proceeds.",
+                "2. CREATE ACCESS PACKAGE in Entra ID Governance > Entitlement Management > Access packages:",
+                "   - Resource roles: groups/apps/SP sites representing '$resName' (e.g., a Security Group whose membership grants the target access).",
+                "3. CREATE ASSIGNMENT POLICY with approval:",
+                "   - Stage 1 approver: $(if($authzNames -match 'Manager'){'Requestor''s manager'}elseif($authzNames -match 'Owner'){'Resource owner'}else{'Specific users/group from ' + $authzNames})",
+                $(if ($stages -ge 2) { "   - Stage 2 approver: $(if($authzNames -match 'IT|Security'){'IT or Security team group'}else{'Secondary approver group (define based on AuthZ WF logic)'})." } else { "   - Single-stage approval." }),
+                "   - Justification required: Yes (mirrors MIM 'reason' field).",
+                "   - Expiration: Set to match MIM request timeout (default 14 days).",
+                "4. REQUESTOR SCOPE: Map MIM principal '$prinName'$(if($prinFilterShort){" (filter: $prinFilterShort)"}else{''}) to AP requestor 'Specific users and groups' policy.",
+                "5. ENABLE ACCESS REVIEWS (quarterly recommended) for periodic validation."
             ) -Details @(
-                "Original Set filter: $(if($resSetCtx){$resSetCtx.FilterReadable}else{'(built-in set — no custom filter)'})",
-                "Attributes used: $(if($triggerAttrs){$triggerAttrs}else{'(none — built-in set)'})",
-                'Dynamic groups re-evaluate every ~24 hours or on user attribute changes.',
-                'For Administrative Units: use the same dynamic rule, then assign scoped roles to admins at the AU level.'
-            ) -Template 'DynGroup'
+                "Authorization workflow(s): $authzNames.",
+                "Resource Set: '$resName' ($resFilter).",
+                "Principal Set: '$prinName' ($prinFilter)."
+            ) -Limitations $feas.Limitations
         }
-    }
-    $m | Add-Member -NotePropertyName Recommendation -NotePropertyValue $rec -Force
-    $m | Add-Member -NotePropertyName Justification -NotePropertyValue $just -Force
-    $m | Add-Member -NotePropertyName Confidence -NotePropertyValue $conf -Force
-    $m | Add-Member -NotePropertyName FullRec -NotePropertyValue $fullRec -Force
-}
 
-# Workflow recs
-foreach ($w in $customWfs) {
-    $rec = ''; $just = ''; $conf = ''; $fullRec = $null
-    # Build description of what this workflow does
-    $wfDesc = "Workflow '$($w.DisplayName)' (Phase: $($w.WorkflowType)). Activities: $($w.Activities)."
-    if ($w.ReferencedAttributes) { $wfDesc += " Attributes referenced: $($w.ReferencedAttributes)." }
-    if ($w.HasEmbeddedScript -eq 'Yes') { $wfDesc += " Contains embedded PowerShell script." }
-    if ($w.HasSyncRuleScope -eq 'Yes') { $wfDesc += " Adds Synchronization Rule(s) to user scope (triggers provisioning)." }
-    # Determine target object type from related MPRs
-    $relatedMprs = $customMprs | Where-Object { $_.ActionWorkflows -match $w.ObjectGuid -or $_.AuthorizationWorkflows -match $w.ObjectGuid }
-    $triggeredByRequestMpr = $relatedMprs | Where-Object { $_.MPRType -eq 'Request' } | Select-Object -First 1
-    $targetObjectContext = ''
-    if ($triggeredByRequestMpr) {
-        $resSet = $triggeredByRequestMpr.ResourceCurrentSet
-        if ($resSet) {
-            $resSetGuid = $resSet -replace 'urn:uuid:',''
-            $resSetName = if ($guidToName.ContainsKey($resSetGuid)) { $guidToName[$resSetGuid] } else { '' }
-            if ($resSetName -and $resSetName -notmatch 'Person|User|Group|All People|All Groups') {
-                $targetObjectContext = $resSetName
-            }
-        }
-        $wfDesc += " Triggered by Request MPR: '$($triggeredByRequestMpr.DisplayName)' (Action: $($triggeredByRequestMpr.ActionType))."
-    }
-
-    if ($w.HasSyncRuleScope -eq 'Yes') {
-        $rec = 'Lifecycle Workflow + Access Package task'
-        $just = 'Adds SR to scope = provisioning. Use LCW to assign Access Package.'
-        $conf = 'Partial Equivalent'
-        # Resolve Sync Rule details
-        $srCtx = Resolve-SyncRuleContext $w
-        $srContextText = if ($srCtx.Count -gt 0) {
-            ($srCtx | ForEach-Object { "SR '$($_.Name)' → $($_.Direction) to '$($_.ConnectedSystem)' ($($_.ConnectedObjectType))" }) -join '; '
-        } else { 'Sync Rule details not resolved from XOML.' }
-        # Resolve parent MPR context for trigger info
-        $parentMprContext = ''
-        $executionScope = ''
-        if ($triggeredByRequestMpr) {
-            $parentMprContext = "Triggered by MPR '$($triggeredByRequestMpr.DisplayName)' (Action: $($triggeredByRequestMpr.ActionType))."
-            $resSetCtx = Resolve-SetContext $triggeredByRequestMpr.ResourceCurrentSet
-            if ($resSetCtx -and $resSetCtx.Filter) {
-                $executionScope = "Execution scope from Set '$($resSetCtx.Name)': $($resSetCtx.FilterReadable.Substring(0,[Math]::Min(150,$resSetCtx.FilterReadable.Length))). Attributes: $($resSetCtx.Attributes)."
-            }
-        }
-        $lcwTemplate = if ($triggeredByRequestMpr) { switch -Regex ($triggeredByRequestMpr.ActionType) { 'Create|Add' { 'Joiner' } 'Delete|Remove' { 'Leaver' } default { 'Mover' } } } else { 'Mover' }
-        $fullRec = New-FullRec -Title "LCW ($lcwTemplate) Task: Request Access Package Assignment" -Description $wfDesc -Steps @(
-            "1. CURRENT STATE: This workflow adds Sync Rule(s) to user scope, triggering provisioning: $srContextText",
-            "2. PARENT MPR: $parentMprContext",
-            $(if($executionScope) { "3. SCOPE: $executionScope" } else { "3. SCOPE: $(if($triggeredByRequestMpr){"From MPR '$($triggeredByRequestMpr.DisplayName)' — resource set could not be resolved. Action type: $($triggeredByRequestMpr.ActionType), Action params: $($triggeredByRequestMpr.ActionParameters)."}else{'No parent MPR found. Define LCW execution condition based on target user population.'})" }),
-            "4. CREATE ACCESS PACKAGE: In Entra Entitlement Management, create a package containing the app/resource that '$($srCtx | Select-Object -First 1 | ForEach-Object { $_.ConnectedSystem })' represents.",
-            "5. CONFIGURE LCW ($lcwTemplate template):",
-            "   - Add task: 'Request user access package assignment' (accessPackageId = package from step 4).",
-            "   - Trigger: $(switch ($lcwTemplate) { 'Joiner' { 'employeeHireDate-based' } 'Leaver' { 'employeeLeaveDateTime-based' } default { 'Attribute change matching the Set filter' } }).",
-            $(if($resSetCtx -and $resSetCtx.Attributes) { "   - Execution condition: Based on $($resSetCtx.Attributes) from the scope filter." } else { '   - Execution condition: Scope to target user population.' }),
-            '6. PROVISIONING CONFIG: Map Sync Rule attribute flows to Enterprise App provisioning attribute mappings in Entra.'
-        ) -Details @(
-            "Sync Rule provisioning targets: $srContextText",
-            $(if($executionScope) { "Scope filter: $executionScope" } else { '' }),
-            "Parent MPR: $parentMprContext",
-            'Auto-assignment policy on the Access Package can replace the event-triggered pattern entirely (evaluates dynamic rules and auto-assigns/removes).',
-            'If the Sync Rule had complex transformation logic in its attribute flows, configure expression-based attribute mappings in the Enterprise App provisioning settings.'
-        ) -Template 'LCW-AP'
-    } elseif ($w.Activities -match 'RunPowerShellScript') {
-        $rec = 'Lifecycle Workflow with custom task extension (Logic App + Azure Automation)'
-        $just = 'Embedded script. Replace with LCW custom task backed by Logic App calling Azure Automation.'
-        $conf = 'Partial Equivalent'
-        $externalTarget = if ($targetObjectContext) { "NOTE: This workflow targets non-standard objects ('$targetObjectContext'). The Logic App must perform operations against an external repository (Cosmos DB, Azure SQL, or third-party API), NOT against Entra ID Graph API." } else { '' }
-        # Build script analysis steps if script bodies were extracted
-        $scriptAnalysisSteps = @()
-        $scriptAnalysisDetails = @()
-        if ($w.EmbeddedScripts -and $w.EmbeddedScripts.Count -gt 0) {
-            $scriptIdx = 0
-            foreach ($scriptInfo in $w.EmbeddedScripts) {
-                $scriptIdx++
-                $prefix = if ($w.EmbeddedScripts.Count -gt 1) { "Script $scriptIdx`: " } else { '' }
-                if ($scriptInfo.Summary -and $scriptInfo.Summary -ne 'Unrecognized command patterns') {
-                    $scriptAnalysisSteps += "1. ${prefix}Detected behavior suggests this script: $($scriptInfo.Summary). Review the original script to confirm exact operations and business rules."
-                    # Generate specific replacement guidance per detected category
-                    foreach ($cat in $scriptInfo.Categories.Keys) {
-                        $cmds = ($scriptInfo.Categories[$cat] | Where-Object { $_ } | Select-Object -Unique) -join ', '
-                        switch ($cat) {
-                            'Active Directory' { $scriptAnalysisDetails += "${prefix}AD operations ($cmds): Replace with Entra Connect Cloud Sync writeback, or if real-time needed, Logic App calling on-premises Data Gateway with AD connector." }
-                            'AD Group Management' { $scriptAnalysisDetails += "${prefix}AD Group operations ($cmds): Replace with LCW built-in tasks 'Add user to group'/'Remove user from group', or Graph API group member endpoints for cloud groups." }
-                            'Exchange' { $scriptAnalysisDetails += "${prefix}Exchange operations ($cmds): Replace with Logic App using Exchange Online Management connector, or Graph API /users/{id}/mailboxSettings." }
-                            'Microsoft Graph' { $scriptAnalysisDetails += "${prefix}Graph operations ($cmds): These can likely run directly in a Logic App using HTTP actions against Graph API (no Automation needed)." }
-                            'Azure AD (legacy)' { $scriptAnalysisDetails += "${prefix}AzureAD module ($cmds): Replace with Microsoft Graph SDK equivalents (Connect-MgGraph, Update-MgUser, etc.)." }
-                            'MSOnline (legacy)' { $scriptAnalysisDetails += "${prefix}MSOnline module ($cmds): Replace with Microsoft Graph SDK equivalents — MSOnline is deprecated." }
-                            'REST API' { $scriptAnalysisDetails += "${prefix}REST API calls ($cmds): Move directly to Logic App HTTP actions — ideal fit for serverless orchestration." }
-                            'SQL Database' { $scriptAnalysisDetails += "${prefix}SQL operations ($cmds): Replace with Logic App SQL Server connector or Azure Function with SQL bindings." }
-                            'Email/SMTP' { $scriptAnalysisDetails += "${prefix}Email operations ($cmds): Replace with LCW built-in 'Send email' task or Logic App Office 365 Outlook connector." }
-                            'File I/O' { $scriptAnalysisDetails += "${prefix}File I/O ($cmds): Replace with Logic App Azure Blob Storage connector or SharePoint connector." }
-                            'FIM/MIM Self-Reference' { $scriptAnalysisDetails += "${prefix}FIM/MIM self-referencing operations ($cmds): These managed MIM objects — replace with Graph API calls to manage Entra ID objects directly." }
-                            'LDAP/DirectoryServices' { $scriptAnalysisDetails += "${prefix}LDAP operations ($cmds): Replace with Graph API for cloud directory, or Logic App with on-premises Data Gateway for legacy LDAP." }
-                        }
-                    }
-                } else {
-                    $scriptAnalysisSteps += "1. ${prefix}Script detected but command patterns could not be automatically classified. Manual review of the original script is required to determine business logic."
-                }
-            }
-        } else {
-            $scriptAnalysisSteps += '1. Embedded PowerShell script detected but body could not be extracted from XOML. Manual review of the workflow XOML is required to understand the script logic.'
-        }
-        # Resolve parent MPR context for trigger/scope
-        $mprContextText = ''
-        $lcwTemplate = 'Mover'
-        $triggerText = 'Attribute-based or time-based.'
-        $scopeText = ''
-        if ($triggeredByRequestMpr) {
-            $lcwTemplate = switch -Regex ($triggeredByRequestMpr.ActionType) { 'Create|Add' { 'Joiner' } 'Delete|Remove' { 'Leaver' } default { 'Mover' } }
-            $mprContextText = "Triggered by MPR '$($triggeredByRequestMpr.DisplayName)' (Action: $($triggeredByRequestMpr.ActionType))."
-            $triggerText = switch ($lcwTemplate) { 'Joiner' { 'employeeHireDate-based (fires before/on hire date).' } 'Leaver' { 'employeeLeaveDateTime-based (fires on/after last day).' } default { "Attribute change event (from MPR action type: $($triggeredByRequestMpr.ActionType))." } }
-            $resSetCtx = Resolve-SetContext $triggeredByRequestMpr.ResourceCurrentSet
-            if ($resSetCtx -and $resSetCtx.Filter) {
-                $scopeText = "Execution scope: Users in Set '$($resSetCtx.Name)' (filter: $($resSetCtx.FilterReadable.Substring(0,[Math]::Min(120,$resSetCtx.FilterReadable.Length)))). Attributes: $($resSetCtx.Attributes)."
-            }
-        } else {
-            # Check for Set Transition MPR
-            $stMpr = $relatedMprs | Where-Object { $_.MPRType -ne 'Request' } | Select-Object -First 1
-            if ($stMpr) {
-                $stSetCtx = Resolve-SetContext $stMpr.ResourceCurrentSet
-                if ($stSetCtx -and $stSetCtx.Filter) {
-                    $mprContextText = "Triggered by Set Transition MPR '$($stMpr.DisplayName)'."
-                    $triggerText = "Attribute change matching Set filter (attributes: $($stSetCtx.Attributes))."
-                    $scopeText = "Execution scope: Set '$($stSetCtx.Name)' filter: $($stSetCtx.FilterReadable.Substring(0,[Math]::Min(120,$stSetCtx.FilterReadable.Length)))."
-                }
-            }
-        }
-        $fullRec = New-FullRec -Title "Lifecycle Workflow ($lcwTemplate) + Custom Task Extension (Logic App + Azure Automation)" -Description $wfDesc -Steps (@(
-            $scriptAnalysisSteps
-            "2. CONTEXT: $mprContextText",
-            "3. CREATE LIFECYCLE WORKFLOW ($lcwTemplate template):",
-            "   - Trigger: $triggerText",
-            $(if($scopeText) { "   - $scopeText" } else { '   - Scope to target user population based on parent MPR resource set.' }),
-            '4. Add a "Run a custom task extension" task in the LCW, backed by a Logic App:',
-            '   - Logic App trigger: "When a HTTP request is received" (required for LCW custom tasks).',
-            '   - Logic App actions: Azure Automation > Create Job (to run the migrated script as a Runbook).',
-            '   - Logic App response: Return taskStatus (completed/failed) to LCW.',
-            '5. Convert the MIM PowerShell script to an Azure Automation Runbook:',
-            '   - Replace FIM/MIM cmdlets with Microsoft Graph SDK or Az.* module equivalents.',
-            '   - Use Managed Identity for authentication (no stored credentials).',
-            '   - Add error handling and logging to Log Analytics.',
-            $(if($externalTarget){"6. $externalTarget"}else{'6. Test the full chain: LCW trigger > Logic App > Automation Runbook > verify outcome.'})
-        )) -Details (@(
-            $scriptAnalysisDetails
-            $(if($mprContextText) { "Parent MPR: $mprContextText" } else { '' }),
-            $(if($scopeText) { "Scope: $scopeText" } else { '' }),
-            'Azure Automation benefits: native PowerShell execution, hybrid runbook worker for on-premises access, built-in credential management.',
-            'Logic App serves as the HTTP-triggered bridge between LCW and Azure Automation (LCW cannot call Automation directly).',
-            $(if($targetObjectContext){"EXTERNAL TARGET: Operations must target the external repository where '$targetObjectContext' data is stored, not Entra ID."}else{'For scripts that only call Graph API, you can skip Automation and implement logic directly in the Logic App with HTTP actions.'})
-        )) -Template 'LCW'
-    } elseif ($w.Activities -match 'UpdateResources') {
-        # Data-driven: use actual referenced attributes
-        $attrs = if ($w.ReferencedAttributes) { $w.ReferencedAttributes } else { 'unknown attributes' }
-        if ($targetObjectContext) {
-            # Updating non-User/Group objects
-            if ($triggeredByRequestMpr) {
-                $rec = 'Custom External UI + Lifecycle Workflow with custom task extension'
-                $just = "Updates attributes on custom objects ('$targetObjectContext'). Requires external repository + custom UI for user-initiated changes."
-                $conf = 'No Native Equivalent'
-                $fullRec = New-FullRec -Title 'Custom UI + LCW Custom Task for External Object Updates' -Description $wfDesc -Steps @(
-                    "1. This workflow updates attributes ($attrs) on custom object type '$targetObjectContext' triggered by user requests.",
-                    '2. Since Entra ID does not support custom objects, the data lives in an external repository (Cosmos DB / Azure SQL).',
-                    '3. For user-initiated updates (triggered from Request MPR), build a custom UI:',
-                    '   - Power Apps connected to the external repository, or custom web app with Entra authentication.',
-                    '   - The UI replaces the MIM Portal form that users previously used to make changes.',
-                    '4. Behind the UI, use a Lifecycle Workflow with custom task extension (Logic App) to:',
-                    '   - Validate the update request against business rules.',
-                    '   - Execute the PATCH/PUT operation against the external repository API.',
-                    '   - Log the change for audit trail in Azure Monitor.',
-                    "5. The Logic App must target the external repository API (NOT Graph API) since '$targetObjectContext' is not an Entra object."
-                ) -Details @(
-                    "IMPORTANT: The Logic App operations target the external repository where '$targetObjectContext' data resides, not Microsoft Graph.",
-                    'Power Apps + Dataverse provides the fastest path for building CRUD forms with built-in RBAC.',
-                    'If approval is needed before updates, add an approval step in the Logic App using Power Automate Approvals connector.'
-                ) -Template 'CustomUI'
+        '^P6[ab]$' {
+            $authnNames = ($A.RelWfs.AuthN | ForEach-Object { "'$($_.DisplayName)'" }) -join ', '
+            if ($primary -eq 'P6a') {
+                $shortRec = 'SSPR + Authentication Methods policy + TAP (for password/credential gate)'
+                $shortJust = "AuthN WF guards password/credential operation. Map to SSPR + Auth Methods."
+                $feas = Test-EntraFeasibility -TemplateId 'SSPR' -Context @{}
+                $fullRec = New-FullRec -Title 'SSPR + Authentication Methods Policy' -Description $A.Narrative -Template 'SSPR' -Steps @(
+                    "1. The MPR challenges users in '$prinName' with $authnNames before $($m.ActionType) on '$resName' (password/credential context).",
+                    "2. ENABLE SSPR: Entra admin > Protection > Password reset. Configure registration, notifications, and required authentication methods.",
+                    "3. AUTHENTICATION METHODS POLICY: Entra > Protection > Authentication methods. Enable Microsoft Authenticator, FIDO2, OATH, etc. matching the MIM gate strength.",
+                    "4. For initial credential provisioning use TAP (Temporary Access Pass): Auth methods > TAP. Add 'Generate TAP' to the Joiner LCW.",
+                    "5. SCOPE: Target '$prinName' via the SSPR policy 'Selected groups' setting."
+                ) -Details @("AuthN WF(s): $authnNames.", "Action: $($m.ActionType) on '$resName'.") -Limitations $feas.Limitations
             } else {
-                $rec = 'Lifecycle Workflow with custom task extension (targets external repository)'
-                $just = "Updates '$targetObjectContext' objects. Logic App must target external store, not Entra."
-                $conf = 'Partial Equivalent'
-                $fullRec = New-FullRec -Title 'LCW Custom Task Extension Targeting External Repository' -Description $wfDesc -Steps @(
-                    "1. This workflow updates attributes ($attrs) on '$targetObjectContext' objects which don't exist in Entra ID.",
-                    "2. Create a Lifecycle Workflow: $(if($triggeredByRequestMpr){ $trSetCtx = Resolve-SetContext $triggeredByRequestMpr.ResourceCurrentSet; if($trSetCtx -and $trSetCtx.FilterReadable){ "Scope from MPR '$($triggeredByRequestMpr.DisplayName)' Set '$($trSetCtx.Name)' filter: $($trSetCtx.FilterReadable.Substring(0,[Math]::Min(150,$trSetCtx.FilterReadable.Length)))." } else { "Triggered by MPR '$($triggeredByRequestMpr.DisplayName)' (Action: $($triggeredByRequestMpr.ActionType)). Use the MPR action type to select LCW template." } } else { 'No parent MPR found — this may be a Set Transition WF. Use attribute-based trigger.' })",
-                    '3. Add a "Run a custom task extension" task backed by a Logic App:',
-                    '   - HTTP trigger receives the event context from LCW.',
-                    "   - HTTP action performs PATCH against the external repository API where '$targetObjectContext' data is stored.",
-                    '   - Response returns taskStatus to LCW.',
-                    "4. The Logic App targets the external repository (Cosmos DB / Azure SQL / custom API) — NOT Microsoft Graph, since '$targetObjectContext' is not an Entra object type.",
-                    '5. Implement retry logic and error handling for external system availability.'
-                ) -Details @(
-                    "IMPORTANT: All CRUD operations must target the external data store, not Entra ID. '$targetObjectContext' objects cannot exist in the directory.",
-                    'Use Managed Identity to authenticate the Logic App to Azure-hosted repositories.',
-                    'For third-party APIs, store credentials in Azure Key Vault and reference from Logic App.'
-                ) -Template 'LCW'
+                $shortRec = 'Conditional Access + Authentication Strengths'
+                $shortJust = "AuthN WF gates a non-password operation. Map to CA with authentication strength."
+                $feas = Test-EntraFeasibility -TemplateId 'CA-Policy' -Context @{}
+                $fullRec = New-FullRec -Title 'Conditional Access + Authentication Strengths' -Description $A.Narrative -Template 'CA-Policy' -Steps @(
+                    "1. The MPR requires authentication challenge $authnNames before '$prinName' can $($m.ActionType) on '$resName'.",
+                    "2. CREATE CA POLICY: Entra > Protection > Conditional Access > New policy.",
+                    "   - Users: target '$prinName' (Security Group mirroring the MIM principal Set).",
+                    "   - Cloud apps: the application(s) representing the target operation.",
+                    "   - Conditions: optional location/device filters.",
+                    "   - Grant: Require MFA AND Authentication Strength = $(if($authnNames -match 'FIDO|Strong|Phishing'){'Phishing-resistant MFA'}else{'Multi-factor authentication'}).",
+                    "3. AUTHENTICATION METHODS POLICY: ensure allowed methods (FIDO2, Microsoft Authenticator, phone) are configured under Protection > Authentication methods.",
+                    "4. NAMED LOCATIONS (optional): replace MIM network-based gates."
+                ) -Details @("AuthN WF(s): $authnNames.", "Principal scope: $prinFilter.") -Limitations $feas.Limitations
             }
-        } else {
-            $rec = 'Lifecycle Workflow with custom task extension'
-            $just = "Updates attributes: $attrs. Use LCW task with Logic App calling Graph API PATCH."
-            $conf = 'Direct Equivalent'
-            $fullRec = New-FullRec -Title 'LCW Custom Task: Update User/Group Attributes' -Description $wfDesc -Steps @(
-                "1. This workflow updates the following attributes on users/groups: $attrs.",
-                "2. Create a Lifecycle Workflow: $(if($triggeredByRequestMpr){ $trSetCtx2 = Resolve-SetContext $triggeredByRequestMpr.ResourceCurrentSet; $lcwT = switch -Regex ($triggeredByRequestMpr.ActionType) { 'Create|Add' {'Joiner'} 'Delete|Remove' {'Leaver'} default {'Mover'} }; "Use $lcwT template (based on MPR '$($triggeredByRequestMpr.DisplayName)' action: $($triggeredByRequestMpr.ActionType)).$(if($trSetCtx2 -and $trSetCtx2.FilterReadable){" Scope from Set '$($trSetCtx2.Name)': $($trSetCtx2.FilterReadable.Substring(0,[Math]::Min(120,$trSetCtx2.FilterReadable.Length)))."}else{''})"}else{'No parent MPR found. Default to Mover template with attribute-based trigger.'})",
-                '3. Add a "Run a custom task extension" task backed by a Logic App:',
-                '   - HTTP trigger: Receives userId and context from LCW.',
-                "   - HTTP action: PATCH https://graph.microsoft.com/v1.0/users/{userId} with body: { $($attrs -replace '\|', ', ') }.",
-                '   - Response: Return taskStatus (completed/failed) to LCW.',
-                '4. For group membership updates: prefer the built-in LCW tasks "Add user to group" / "Remove user from group".',
-                '5. For manager assignment: use built-in LCW task "Assign manager" if available, otherwise Graph API PUT /users/{id}/manager/$ref.'
-            ) -Details @(
-                "Specific attributes to update: $attrs. Map each to the corresponding Graph API property name.",
-                'Built-in LCW tasks that may cover some of these updates without needing a Logic App: Add to group, Remove from group, Enable account, Disable account.',
-                'For bulk attribute updates, use Microsoft Graph batch endpoint ($batch) in the Logic App for efficiency.'
-            ) -Template 'LCW'
         }
-    } elseif ($w.Activities -match 'CreateResource') {
-        if ($targetObjectContext) {
-            $rec = 'Custom External UI + Lifecycle Workflow with custom task extension'
-            $just = "Creates custom objects ('$targetObjectContext'). Requires external repo + custom UI."
-            $conf = 'No Native Equivalent'
-            $fullRec = New-FullRec -Title 'Custom UI for External Object Creation' -Description $wfDesc -Steps @(
-                "1. This workflow creates objects of type '$targetObjectContext' which cannot exist in Entra ID.",
-                '2. Build a custom UI (Power Apps or web app) for users to initiate creation requests.',
-                '3. Behind the UI, a Lifecycle Workflow with custom task extension (Logic App) handles:',
-                '   - POST to the external repository API to create the object.',
-                '   - Populate required attributes from the request context.',
-                '   - Return creation status and object ID to the caller.',
-                "4. All operations target the external repository — '$targetObjectContext' cannot be created in Entra ID.",
-                "5. $(if($triggeredByRequestMpr){ $pGuid = ($triggeredByRequestMpr.PrincipalSet -replace 'urn:uuid:','').Trim(); $pName = if($guidToName.ContainsKey($pGuid)){$guidToName[$pGuid]}else{'?'}; "Implement authorization: Only members of '$pName' (MPR principal set) should be allowed to create objects. Enforce in the Logic App or Power App RBAC." }else{'Implement authorization checks matching the original MPR permissions.'})"
-            ) -Details @(
-                "IMPORTANT: The Logic App creates objects in the external repository, not in Entra ID.",
-                'If the MIM Portal form collected specific fields, replicate those in the Power Apps form.',
-                'Add Power Automate Approvals if the original MPR had authorization workflows.'
-            ) -Template 'CustomUI'
-        } else {
-            $rec = 'Lifecycle Workflow - Joiner template'
-            $just = 'Resource creation maps to LCW joiner flow.'
-            $conf = 'Direct Equivalent'
-            $fullRec = New-FullRec -Title 'Configure Lifecycle Workflow - Joiner Template' -Description $wfDesc -Steps @(
-                '1. Create a Lifecycle Workflow using the "Onboard new hire employee" (Joiner) template.',
-                '2. Trigger settings:',
-                '   - Trigger type: Attribute-based (employeeHireDate) or Time-based (days before/after hire date).',
-                "   - Scope: $(if($triggeredByRequestMpr){ $jSetCtx = Resolve-SetContext $triggeredByRequestMpr.ResourceCurrentSet; if($jSetCtx -and $jSetCtx.FilterReadable){"From MPR '$($triggeredByRequestMpr.DisplayName)' Set '$($jSetCtx.Name)': $($jSetCtx.FilterReadable.Substring(0,[Math]::Min(150,$jSetCtx.FilterReadable.Length)))."}else{"Based on MPR '$($triggeredByRequestMpr.DisplayName)' targeting '$($triggeredByRequestMpr.ActionType)'."}  }else{'All new hires or define specific scope rules matching the original MIM trigger.'})",
-                '3. Pre-hire tasks (run before start date):',
-                '   - Generate Temporary Access Pass (TAP) and send to manager.',
-                '   - Send welcome email with onboarding instructions.',
-                '4. Day-of-hire tasks:',
-                '   - Enable user account.',
-                '   - Add user to required groups.',
-                '   - Request access package assignment (for app provisioning).',
-                '5. Post-hire tasks:',
-                '   - Send reminder email (training, orientation).',
-                '   - Custom task extension for any additional logic (Logic App).'
-            ) -Details @(
-                'Joiner template supports pre-hire (negative offset from hire date), day-of, and post-hire (positive offset) task scheduling.',
-                'TAP generation provides passwordless first sign-in experience.',
-                'If MIM created resources in external systems, add a custom task extension calling a Logic App that provisions to those systems.'
-            ) -Template 'LCW'
-        }
-    } elseif ($w.Activities -match 'DeleteResources') {
-        if ($targetObjectContext) {
-            $rec = 'Custom External UI + Lifecycle Workflow with custom task extension'
-            $just = "Deletes custom objects ('$targetObjectContext'). Requires external repo + custom UI."
-            $conf = 'No Native Equivalent'
-            $fullRec = New-FullRec -Title 'Custom UI for External Object Deletion' -Description $wfDesc -Steps @(
-                "1. This workflow deletes objects of type '$targetObjectContext' which are stored externally.",
-                '2. If triggered by user request (Request MPR), build a custom UI for deletion confirmation.',
-                '3. Behind the UI, a Lifecycle Workflow with custom task extension (Logic App) handles:',
-                '   - DELETE against the external repository API.',
-                '   - Cascade cleanup of related records if needed.',
-                '   - Audit logging of the deletion event.',
-                "4. All operations target the external repository — '$targetObjectContext' does not exist in Entra ID.",
-                '5. Implement soft-delete with retention period if the original MIM process supported undo.'
-            ) -Details @(
-                "IMPORTANT: Deletion operations target the external repository, not Entra ID.",
-                'Consider soft-delete pattern: mark as deleted, then permanently remove after retention period.',
-                'Log all deletions to Azure Monitor for compliance and audit requirements.'
-            ) -Template 'CustomUI'
-        } else {
-            $rec = 'Lifecycle Workflow - Leaver template'
-            $just = 'Deletion maps to LCW leaver (disable then delete).'
-            $conf = 'Direct Equivalent'
-            $fullRec = New-FullRec -Title 'Configure Lifecycle Workflow - Leaver Template' -Description $wfDesc -Steps @(
-                '1. Create a Lifecycle Workflow using the "Offboard an employee" (Leaver) template.',
-                '2. Trigger settings:',
-                '   - Trigger type: Attribute-based (employeeLeaveDateTime) or Time-based (days before/after leave date).',
-                "   - Scope: $(if($triggeredByRequestMpr){ $lSetCtx = Resolve-SetContext $triggeredByRequestMpr.ResourceCurrentSet; if($lSetCtx -and $lSetCtx.FilterReadable){"From MPR '$($triggeredByRequestMpr.DisplayName)' Set '$($lSetCtx.Name)': $($lSetCtx.FilterReadable.Substring(0,[Math]::Min(150,$lSetCtx.FilterReadable.Length)))."}else{"Based on MPR '$($triggeredByRequestMpr.DisplayName)' targeting '$($triggeredByRequestMpr.ActionType)'."}  }else{'All departing users or define scope matching the original MIM trigger.'})",
-                '3. Pre-offboarding tasks (before last day):',
-                '   - Send offboarding notification to manager.',
-                '   - Revoke access package assignments.',
-                '4. Last-day tasks:',
-                '   - Disable user account.',
-                '   - Remove user from all groups.',
-                '   - Remove all access package assignments.',
-                '   - Revoke sign-in sessions.',
-                '5. Post-offboarding tasks (retention period):',
-                '   - Delete user account (after configurable retention: 30/60/90 days).',
-                '   - Custom task extension for external system deprovisioning (Logic App).',
-                '6. Configure task failure handling: continue on error, notification on failure.'
-            ) -Details @(
-                'Best practice: Disable first, delete after retention period. This allows recovery if offboarding was in error.',
-                'Leaver workflows integrate with Access Reviews for just-in-time access removal.',
-                'For MIM delete cascades to external systems, add custom task extensions calling Logic Apps per target system.'
-            ) -Template 'LCW'
-        }
-    } elseif ($w.Activities -match 'SendEmailNotification') {
-        $rec = 'Lifecycle Workflow with built-in email task'
-        $just = 'Notification. Use LCW built-in "Send email" task.'
-        $conf = 'Direct Equivalent'
-        $fullRec = New-FullRec -Title 'LCW Built-in Email Task' -Description $wfDesc -Steps @(
-            '1. Add the built-in "Send email" task to the appropriate Lifecycle Workflow (Joiner/Mover/Leaver).',
-            '2. Configure the email task with:',
-            "   - Subject: $(if($w.EmbeddedScripts -and $w.EmbeddedScripts -match 'Subject[=:]?\s*[''"]([^''"]+)') { "From WF XOML: '$($Matches[1])'." } elseif($triggeredByRequestMpr) { "Related to MPR '$($triggeredByRequestMpr.DisplayName)' ($($triggeredByRequestMpr.ActionType)). Compose subject reflecting this action." } else { 'Extract from the WF XOML EmailSubject property.' })",
-            '   - Body: Use dynamic content placeholders: {{userDisplayName}}, {{managerDisplayName}}, {{userEmail}}.',
-            '   - CC recipients: Map from original notification recipients.',
-            '3. If the email requires rich HTML formatting or attachments beyond LCW capabilities:',
-            '   - Add a "Run a custom task extension" task instead.',
-            '   - The Logic App uses Office 365 Outlook > Send an email (V2) connector with full HTML body support.',
-            '4. For approval notifications: These are handled automatically by Access Package built-in notifications (no custom setup).'
-        ) -Details @(
-            'LCW email task supports basic templating with user/manager context variables.',
-            'For complex templates (HTML, attachments, conditional content), use LCW custom task extension backed by Logic App with O365 connector.',
-            'O365 connector supports: To, CC, BCC, attachments, importance flag, full HTML body.'
-        ) -Template 'LCW'
-    } elseif ($w.Activities -match 'RequestApproval') {
-        $rec = 'Access Package with approval policy'
-        $just = 'Approval maps to Access Package approval flows.'
-        $conf = 'Direct Equivalent'
-        $fullRec = New-FullRec -Title 'Configure Access Package Approval Policy' -Description $wfDesc -Steps @(
-            '1. Create or update an Access Package Assignment Policy with approval settings:',
-            '   - Approval required: Yes',
-            '   - Number of stages: Match MIM approval levels (1-stage for simple, 2-stage for escalation).',
-            '2. Stage 1 configuration:',
-            "   - Approvers: $(if($triggeredByRequestMpr){ $pG2 = ($triggeredByRequestMpr.PrincipalSet -replace 'urn:uuid:','').Trim(); $pN2 = if($guidToName.ContainsKey($pG2)){$guidToName[$pG2]}else{'?'}; "Principal Set '$pN2' defines the requestor scope. For approvers, use manager-as-approver if the WF used ManagerApproval, or use the specific group/user from the AuthZ WF." }else{'Use manager-as-approver or specific group/user based on original WF configuration.'})",
-            '   - Approval timeout: Match MIM timeout (default 14 days).',
-            '   - Approver justification required: Yes.',
-            '3. Stage 2 configuration (if MIM had escalation):',
-            '   - Fallback approvers: Secondary approval group or alternate managers.',
-            '   - Escalation: Enable with timeout from Stage 1.',
-            '4. Requestor experience:',
-            '   - Justification required: Yes (maps to MIM reason field).',
-            '   - Questions: Add custom questions if MIM collected additional info.',
-            '5. Post-approval: Configure auto-assignment or manual fulfillment.'
-        ) -Details @(
-            'Best practices: Set reasonable timeouts (7-14 days), enable email notifications for pending approvals.',
-            'Manager-as-approver: Use "Requestor manager" as approver type for automatic manager resolution.',
-            'For complex approval chains beyond 2 stages, use LCW custom task extension with Logic App calling Power Automate Approvals connector.',
-            'Separation of duties: Different approvers per stage prevents self-approval.'
-        ) -Template 'AP'
-    } elseif ($w.Activities -match 'FunctionActivity') {
-        $rec = 'Lifecycle Workflow with custom task extension'
-        $just = 'MIMWAL function. Map to LCW custom task backed by Logic App.'
-        $conf = 'Partial Equivalent'
-        $externalNote = if ($targetObjectContext) { "IMPORTANT: This workflow targets '$targetObjectContext' objects stored in an external repository. The Logic App must perform operations against that external system (Cosmos DB, Azure SQL, or third-party API), NOT against Entra ID Graph API." } else { '' }
-        $fullRec = New-FullRec -Title 'LCW Custom Task Extension (Logic App)' -Description $wfDesc -Steps @(
-            '1. This MIMWAL Function Activity contains custom business logic that must be migrated to a Logic App.',
-            '2. Create a Lifecycle Workflow to orchestrate the process:',
-            "   - Template: $(if($triggeredByRequestMpr){ $fLcwT = switch -Regex ($triggeredByRequestMpr.ActionType) { 'Create|Add' {'Joiner'} 'Delete|Remove' {'Leaver'} default {'Mover'} }; "$fLcwT (based on MPR '$($triggeredByRequestMpr.DisplayName)' action: $($triggeredByRequestMpr.ActionType))." }else{'Select Joiner/Mover/Leaver based on the lifecycle event this WF handles.'})",
-            '   - Add a "Run a custom task extension" task.',
-            '3. Create a Logic App (Consumption or Standard tier):',
-            '   - Trigger: "When a HTTP request is received" (required for LCW custom task extensions).',
-            '   - Request body JSON schema: define based on the data the function needs (user ID, attributes, etc.).',
-            '4. Implement business logic with Logic App actions:',
-            '   - HTTP actions for API calls (Graph API for Entra objects, or external API for custom objects).',
-            '   - Condition actions for branching logic (replacing MIMWAL If/Then).',
-            '   - For each loops for batch operations.',
-            '5. Add Response action: Return taskStatus (completed/failed) to LCW.',
-            '6. Register the Logic App as a Custom Task Extension in Entra ID Governance.',
-            $(if($externalNote){$externalNote}else{'7. Test end-to-end: LCW trigger > Logic App execution > verify outcome in target system.'})
-        ) -Details @(
-            'MIMWAL common functions and their Logic App equivalents:',
-            '  - UpdateLookup: HTTP PATCH to Graph API (or external API for custom objects)',
-            '  - CreateResource: HTTP POST to Graph API (or external API)',
-            '  - DeleteResource: HTTP DELETE to Graph API (or external API)',
-            '  - EmailNotification: O365 Outlook Send email connector',
-            '  - RunPowerShell: Azure Automation Runbook (invoked via Logic App connector)',
-            '  - GenerateUniqueValue: Expression functions or Azure Function',
-            'Logic App managed identity: Use system-assigned MI with appropriate API permissions for secure access.',
-            $(if($targetObjectContext){"EXTERNAL TARGET: All data operations must target the repository where '$targetObjectContext' is stored."}else{'Error handling: Configure run-after settings and try/catch patterns with Scope actions.'})
-        ) -Template 'LCW'
-    } elseif ($w.Activities -match 'GenerateUniqueValue') {
-        $rec = 'Inbound Provisioning API SelectUniqueValue()'
-        $just = 'Unique value generation in provisioning expressions.'
-        $conf = 'Direct Equivalent'
-        $fullRec = New-FullRec -Title 'Use Provisioning Expression Function' -Description $wfDesc -Steps @(
-            '1. In Entra ID provisioning attribute mappings, use the SelectUniqueValue() expression function.',
-            '2. Example: SelectUniqueValue(Join(".", [givenName], [surname], "@contoso.com"), Join(".", [givenName], Mid([surname],1,1), "@contoso.com"))',
-            '3. The function tries each expression in order until a unique value is found in the directory.',
-            '4. Configure in: Enterprise App > Provisioning > Attribute Mappings > target attribute > Expression.'
-        ) -Details @(
-            'SelectUniqueValue supports up to 10 expression parameters tried in order.',
-            'Works with Inbound Provisioning API and app provisioning attribute mappings.',
-            'For complex generation logic beyond expressions, use a LCW custom task extension (Logic App) as a pre-processing step.'
-        ) -Template 'Provisioning'
-    } else {
-        $rec = 'Lifecycle Workflow with custom task extension'
-        $just = 'Manual analysis needed. Default to LCW with Logic App custom task.'
-        $conf = 'Review'
-        $fullRec = New-FullRec -Title 'Manual Review - Default to LCW Custom Task' -Description $wfDesc -Steps @(
-            '1. This workflow uses activities not automatically mapped to Entra ID equivalents.',
-            "2. Activities detected: $($w.Activities)",
-            '3. Default recommendation: Create a Lifecycle Workflow with a "Run a custom task extension" task.',
-            '4. The custom task extension (Logic App) should implement the equivalent business logic.',
-            "5. $(if($triggeredByRequestMpr){"This WF is triggered by MPR '$($triggeredByRequestMpr.DisplayName)' (Action: $($triggeredByRequestMpr.ActionType)). Use this context to determine the LCW template and scope."}else{"No parent MPR found — this WF may be orphaned or referenced by a built-in MPR. Validate if it is still needed before migrating."})"
-        ) -Details @('For unrecognized patterns, a combination of Lifecycle Workflow + Logic App custom task extension typically covers the requirement.', 'Analyze the workflow XOML to understand the exact business requirement before implementing.') -Template 'Review'
-    }
-    # === Per-activity secondary recommendations (Change 3) ===
-    # If workflow has multiple activities, append guidance for each non-primary activity
-    $activityList = ($w.Activities -split ',') | ForEach-Object { $_.Trim() } | Where-Object { $_ }
-    if ($activityList.Count -gt 1 -and $fullRec) {
-        # Determine which activity was the "primary" (the one that matched the if/elseif)
-        $primaryActivity = ''
-        if ($w.HasSyncRuleScope -eq 'Yes') { $primaryActivity = 'AddToSyncRuleScope' }
-        elseif ('RunPowerShellScript' -in $activityList) { $primaryActivity = 'RunPowerShellScript' }
-        elseif ('UpdateResources' -in $activityList) { $primaryActivity = 'UpdateResources' }
-        elseif ('CreateResource' -in $activityList) { $primaryActivity = 'CreateResource' }
-        elseif ('DeleteResources' -in $activityList) { $primaryActivity = 'DeleteResources' }
-        elseif ('SendEmailNotification' -in $activityList) { $primaryActivity = 'SendEmailNotification' }
-        elseif ('RequestApproval' -in $activityList) { $primaryActivity = 'RequestApproval' }
-        elseif ('FunctionActivity' -in $activityList) { $primaryActivity = 'FunctionActivity' }
-        elseif ('GenerateUniqueValue' -in $activityList) { $primaryActivity = 'GenerateUniqueValue' }
-        $secondaryActivities = $activityList | Where-Object { $_ -ne $primaryActivity }
-        if ($secondaryActivities.Count -gt 0) {
-            $additionalSteps = @("Additional activities in this workflow that also need migration:")
-            foreach ($secAct in $secondaryActivities) {
-                $secRec = Get-ActivityRecommendation -Activity $secAct -TargetObjectContext $targetObjectContext -ReferencedAttributes $w.ReferencedAttributes
-                $additionalSteps += "  - $secAct -> $secRec"
+
+        '^P7$' {
+            $hasActionWf = [bool]$m.ActionWorkflows
+            if ($hasActionWf) {
+                $shortRec = "Dynamic Group + Lifecycle Workflow (event-driven from membership change)"
+                $shortJust = "Set Transition with Action WF: replace Set with Dynamic Group; trigger LCW on attribute change."
+                $feas = Test-EntraFeasibility -TemplateId 'LCW' -Context @{ TargetObjectType=$A.TargetObjectKind; ActionType=$m.ActionType }
+                $fullRec = New-FullRec -Title 'Dynamic Group + Mover LCW' -Description $A.Narrative -Template 'DynGroup-LCW' -Steps @(
+                    "1. CURRENT BEHAVIOR: When a user transitions into/out of Set '$resName' (filter: $resFilterShort), the Action WF runs $((($A.RelWfs.Action | ForEach-Object { "'$($_.DisplayName)'" }) -join ', ')).",
+                    "2. CREATE DYNAMIC GROUP that mirrors the Set filter: rule = $resFilterShort translated to Entra dynamic group syntax (e.g., (user.department -eq 'HR')).",
+                    "3. CREATE LCW (Mover): trigger = attribute change matching the Set's pivot attribute. Use scope-in/scope-out behavior.",
+                    "4. Map WF activities to LCW tasks (same as P3 mappings)."
+                ) -Details @("Set: '$resName' filter: $resFilter.") -Limitations $feas.Limitations
+            } else {
+                $shortRec = 'Dynamic Group (no action — pure scope gate)'
+                $shortJust = "Set Transition with no Action WF — pure membership-based scope. Map to Dynamic Group."
+                $feas = Test-EntraFeasibility -TemplateId 'DynGroup' -Context @{ TargetObjectType=$A.TargetObjectKind }
+                $fullRec = New-FullRec -Title 'Dynamic Security Group' -Description $A.Narrative -Template 'DynGroup' -Steps @(
+                    "1. CURRENT BEHAVIOR: Set Transition MPR with no action — pure scope gate fired on membership change of '$resName'.",
+                    "2. CREATE DYNAMIC SECURITY GROUP mirroring the Set filter: $resFilterShort.",
+                    "3. Assign downstream access (groups, apps, role assignments) to this Dynamic Group."
+                ) -Details @("Set filter: $resFilter.") -Limitations $feas.Limitations
             }
-            $fullRec.Steps = @($fullRec.Steps) + $additionalSteps
+        }
+
+        '^P8$' {
+            $shortRec = 'Custom UI (Power Apps + Dataverse) + Power Automate flows'
+            $shortJust = "MPR manages non-standard object type '$($A.TargetObjectKind)' — no Entra equivalent."
+            $feas = Test-EntraFeasibility -TemplateId 'CustomObject' -Context @{ TargetObjectType=$A.TargetObjectKind }
+            $fullRec = New-FullRec -Title 'Custom Application for non-standard object type' -Description $A.Narrative -Template 'CustomObject' -Steps @(
+                "1. The MPR manages '$($A.TargetObjectKind)' — Entra has no native equivalent for this object type.",
+                "2. BUILD CUSTOM UI: Power Apps canvas app (or Power Pages portal) with a CRUD form for the custom entity.",
+                "3. BACKING STORE: Dataverse (preferred, low-code, includes RBAC) OR Azure SQL / Cosmos DB if you need a specific schema.",
+                "4. RBAC: Mirror the MIM permission model in the data store (Dataverse table permissions) or in the Power App (via security groups checked in the OnStart).",
+                "5. WORKFLOWS: Replace MIM WF activities with Power Automate flows behind the form.",
+                "6. APPROVAL: If approval was required, use Power Automate Approvals (auto-handles email + Teams approval cards)."
+            ) -Details @("Target object kind: $($A.TargetObjectKind).") -Limitations $feas.Limitations
+        }
+
+        '^P9$' {
+            $shortRec = 'Manual review — likely retire'
+            $shortJust = 'No grants, no workflows, no clear pattern. Likely legacy or read-only artifact.'
+            $feas = Test-EntraFeasibility -TemplateId 'Review' -Context @{}
+            $fullRec = New-FullRec -Title 'Manual Review Required' -Description $A.Narrative -Template 'Review' -Steps @(
+                "1. The MPR '$($m.DisplayName)' has no GrantRight, no workflows, and no clear MIM pattern. Likely a read-only, legacy, or implicit-permission artifact.",
+                "2. Investigate: Open the MPR in the MIM Portal and check Request History for past hits.",
+                "3. If unused for 90+ days: retire. If used: file an issue with the specifics and reopen this analysis with the additional context."
+            ) -Details @("Action: $($m.ActionType). Principal: '$prinName'. Resource: '$resName'.") -Limitations @()
+        }
+
+        default {
+            $shortRec = 'Manual review'
+            $shortJust = "Unclassified pattern: $primary"
+            $feas = Test-EntraFeasibility -TemplateId 'Review' -Context @{}
+            $fullRec = New-FullRec -Title 'Unclassified — Manual Review' -Description $A.Narrative -Template 'Review' -Steps @("Investigate the MPR manually.") -Details @()
         }
     }
-    $w | Add-Member -NotePropertyName Recommendation -NotePropertyValue $rec -Force
-    $w | Add-Member -NotePropertyName Justification -NotePropertyValue $just -Force
-    $w | Add-Member -NotePropertyName Confidence -NotePropertyValue $conf -Force
-    $w | Add-Member -NotePropertyName FullRec -NotePropertyValue $fullRec -Force
+
+    # Confidence from feasibility
+    $conf = switch ($feas.Feasibility) { 'Direct' { 'Direct Equivalent' } 'Partial' { 'Partial Equivalent' } 'Gap' { 'No Native Equivalent' } default { 'Review' } }
+    if ($primary -eq 'P0') { $conf = 'N/A' }
+
+    # If patterns are hybrid, prepend hybrid notice to short rec
+    if ($A.Patterns.Count -gt 1) {
+        $shortJust = "[Hybrid: $patternsLabel] " + $shortJust
+    }
+
+    return @{ Short=$shortRec; Just=$shortJust; Conf=$conf; FullRec=$fullRec; Feasibility=$feas; Patterns=$A.Patterns; PrimaryPattern=$primary; PatternLabel=$patternsLabel }
 }
 
-# Set recs — CONTEXT-AWARE: recommendation depends on HOW the Set is used across MPRs/WFs
-foreach ($s in $customSets) {
-    # Extract clean XPath from the raw filter XML
-    $cleanFilter = ''
-    if ($s.Filter) {
-        $decodedF = [System.Web.HttpUtility]::HtmlDecode($s.Filter)
-        if ($decodedF -match '(?s)<Filter[^>]*>(.+?)</Filter>') { $cleanFilter = $Matches[1].Trim() }
-        elseif ($decodedF -match '^\s*/') { $cleanFilter = $decodedF.Trim() }
-        else { $cleanFilter = $decodedF.Substring(0, [Math]::Min(200, $decodedF.Length)) }
+
+# --- Sync Rule analyzer + composer ---
+
+# ---------- 6.C — Sync Rule analyzer + composer ----------
+
+function Classify-SyncRule {
+    param($Sr, [int]$WfRefCount, [int]$MprRefCount)
+    if ($WfRefCount -gt 0 -and $MprRefCount -gt 0) { return 'MPR-Triggered' }
+    if ($WfRefCount -gt 0) { return 'WF-Triggered' }
+    # SR fired by sync engine independent of MPRs
+    if (-not $Sr.OutboundIsFilterBased -or $Sr.OutboundIsFilterBased -eq 'False') {
+        return 'Baseline-Fabric'
     }
-    $setDesc = "Set '$($s.DisplayName)' (Membership: $($s.MembershipType))."
-    if ($cleanFilter) { $setDesc += " XPath Filter: $($cleanFilter.Substring(0,[Math]::Min(300,$cleanFilter.Length)))" }
-    if ($s.Description) { $setDesc += " Description: $($s.Description)." }
-    if ($s.ReferencedAttributes) { $setDesc += " Uses attributes: $($s.ReferencedAttributes)." }
+    if ($Sr.OutboundIsFilterBased -eq 'True') {
+        return 'Filter-Based-Outbound'
+    }
+    return 'Unused'
+}
 
-    # --- CROSS-COMPONENT ANALYSIS: find ALL MPRs using this Set and classify them ---
-    $sGuid = $s.ObjectGuid
-    $mprsAsPrincipal = @(); $mprsAsResource = @(); $mprsAsTransition = @()
-    if ($sGuid) {
-        $mprsAsPrincipal = @($customMprs | Where-Object { $_.PrincipalSet -match $sGuid -and $_.Disabled -ne 'True' })
-        $mprsAsResource = @($customMprs | Where-Object { $_.ResourceCurrentSet -match $sGuid -and $_.MPRType -eq 'Request' -and $_.Disabled -ne 'True' })
-        $mprsAsTransition = @($customMprs | Where-Object { ($_.ResourceCurrentSet -match $sGuid -or $_.ResourceFinalSet -match $sGuid) -and $_.MPRType -ne 'Request' -and $_.Disabled -ne 'True' })
+function Get-FlowRuleEntraMapping {
+    param($Flow, $SrAnalysis)
+    # Determine Entra mapping family
+    $dir = $SrAnalysis.Sr.DirectionLabel
+    $sys = $SrAnalysis.Sr.ConnectedSystemName
+
+    $entraType = 'Direct mapping'
+    $entraNote = ''
+    if ($Flow.IsExpression -eq $true -or $Flow.IsExpression -eq 'True') {
+        $entraType = 'Expression mapping'
+        $entraNote = "Translate MIM function `"$($Flow.Expression)`" to Entra expression syntax. Common conversions: IIF→IIF, Left/Mid/Right→Mid, BitAnd/BitOr→BitAnd/BitOr, +(a,b)→Join('',a,b), Trim→Trim, CRLF→ConstAsync(Char(13)+Char(10)). MIMWAL functions have no Entra equivalent — implement in a pre-step Logic App or PowerShell custom extension."
+    }
+    elseif (-not $Flow.Source -or $Flow.Source -match '^"[^"]*"$' -or $Flow.Source -match '^[0-9]+$') {
+        $entraType = 'Constant mapping'
+        $entraNote = "Use a Constant value mapping in the Enterprise App provisioning blade with value $($Flow.Source)."
     }
 
-    # Classify MPR usage patterns
-    $grantMprs = @($mprsAsResource | Where-Object { $_.GrantRight -match 'True' -and -not $_.ActionWorkflows -and -not $_.AuthorizationWorkflows })
-    $actionWfMprs = @($mprsAsResource | Where-Object { $_.ActionWorkflows }) + @($mprsAsTransition | Where-Object { $_.ActionWorkflows })
-    $authzMprs = @($mprsAsResource | Where-Object { $_.AuthorizationWorkflows })
-    $principalOnlyMprs = @($mprsAsPrincipal | Where-Object { $sGuid -and $_.PrincipalSet -match $sGuid -and -not ($_.ResourceCurrentSet -match $sGuid) })
+    $isInitial = ($Flow.FlowType -eq 'Initial')
+    if ($isInitial) {
+        $entraNote += " [INITIAL FLOW] Enable 'Apply this mapping during object creation only' in the Enterprise App provisioning attribute mapping editor."
+    }
+    if ($Flow.FlowType -eq 'Conditional') {
+        $entraNote += " [CONDITIONAL] Move the condition `"$($Flow.Condition)`" into the Enterprise App provisioning Scoping Filter rather than per-attribute condition (Entra has no per-attribute conditional flow)."
+    }
 
-    # Determine target object type from filter
-    $targetObjType = 'Person'
-    if ($cleanFilter -match '^/(\w+)') { $targetObjType = $Matches[1] }
+    # Inbound vs outbound classification
+    $family = ''
+    if ($dir -match 'Inbound') {
+        if ($sys -match 'AD|ActiveDirectory') {
+            $family = 'Entra Connect Sync inbound rule (AD → Entra)'
+        } else {
+            $family = 'Inbound Provisioning API SCIM attribute mapping (external HR/IDP → Entra)'
+        }
+    } elseif ($dir -match 'Outbound') {
+        if ($sys -match 'AD|ActiveDirectory') {
+            $family = 'Entra Connect Sync outbound rule (Entra → AD writeback) — Cloud Sync does not support writeback'
+        } elseif ($sys -match 'SCIM|Workday|ServiceNow|Salesforce|SuccessFactors|SAP') {
+            $family = "Enterprise App SCIM provisioning attribute mapping ($sys)"
+        } else {
+            $family = "ECMA Connector Host attribute mapping OR Logic App + custom SCIM endpoint ($sys)"
+        }
+    } else {
+        $family = 'Direction unclear — verify and pick Inbound Provisioning or Outbound Provisioning accordingly.'
+    }
 
-    # Collect all related WF activities and SR targets
-    $relatedWfInfo = @(); $relatedSrTargets = @(); $relatedAuthzNames = @()
-    foreach ($mpr in $actionWfMprs) {
-        if ($mpr.ActionWorkflows) {
-            foreach ($wg in ($mpr.ActionWorkflows -split '\|' | ForEach-Object { $_.Trim() -replace 'urn:uuid:','' } | Where-Object { $_ })) {
-                $wfObj = $customWfs | Where-Object { $_.ObjectGuid -eq $wg } | Select-Object -First 1
-                if ($wfObj) {
-                    $relatedWfInfo += @{ Name = $wfObj.DisplayName; Activities = $wfObj.Activities; MprName = $mpr.DisplayName }
-                    $srCtx = Resolve-SyncRuleContext $wfObj
-                    if ($srCtx) { $relatedSrTargets += $srCtx }
+    return @{ Family=$family; Type=$entraType; Note=$entraNote }
+}
+
+function Build-SyncRuleNarrative {
+    param($SrAnalysis)
+    $sr = $SrAnalysis.Sr
+    $dir = $sr.DirectionLabel
+    $sys = if ($sr.ConnectedSystemName) { $sr.ConnectedSystemName } else { $sr.ConnectedSystem }
+    $cs = $sr.ConnectedObjectType
+    $mv = $sr.MetaverseObjectType
+    $createsCs = ($sr.CreatesConnectedSystemObject -eq 'True')
+    $createsMv = ($sr.CreatesMetaverseObject -eq 'True')
+    $deprov = ($sr.DisconnectsConnectedSystemObject -eq 'True')
+    $flowCount = $sr.FlowRuleCount
+    $initialCount = (@($sr.FlowRules | Where-Object { $_.FlowType -eq 'Initial' })).Count
+    $persistentCount = (@($sr.FlowRules | Where-Object { $_.FlowType -eq 'Persistent' })).Count
+    $conditionalCount = (@($sr.FlowRules | Where-Object { $_.FlowType -eq 'Conditional' })).Count
+
+    $verb = if ($dir -match 'Outbound') { 'projects' } else { 'imports' }
+    $obj1 = if ($dir -match 'Outbound') { "metaverse '$mv'" } else { "connected '$cs' objects from '$sys'" }
+    $obj2 = if ($dir -match 'Outbound') { "as '$cs' objects in connected system '$sys'" } else { "into metaverse '$mv'" }
+
+    $narr = "Sync Rule '$($sr.DisplayName)' $verb $obj1 $obj2. "
+    if ($createsCs) { $narr += "It creates new objects in the connected system. " }
+    if ($createsMv) { $narr += "It projects new metaverse objects. " }
+    if ($deprov) { $narr += "On disconnect/scope-out it deprovisions the connected-system object. " }
+    if ($sr.RelationshipCriteria) { $narr += "Join key(s): $($sr.RelationshipCriteria). " }
+    if ($sr.ConnectorFilter) { $narr += "Connector filter scope: $($sr.ConnectorFilter). " }
+    if ($sr.OutboundScopingFilter) { $narr += "Outbound scoping filter: $($sr.OutboundScopingFilter). " }
+    $narr += "Carries $flowCount attribute flow rule(s): $persistentCount persistent, $initialCount initial-only, $conditionalCount conditional. "
+    if ($SrAnalysis.TriggeringMprs.Count -gt 0) {
+        $names = ($SrAnalysis.TriggeringMprs | Select-Object -First 3 | ForEach-Object { "'$($_.DisplayName)'" }) -join ', '
+        $more = if ($SrAnalysis.TriggeringMprs.Count -gt 3) { " and $($SrAnalysis.TriggeringMprs.Count - 3) more" } else { '' }
+        $narr += "Triggered by MPR(s): $names$more. "
+    } else {
+        $narr += "Not triggered by any MPR — runs as part of the baseline sync schedule. "
+    }
+    return $narr
+}
+
+function New-SyncRuleRecommendation {
+    param($SrA)
+    $sr = $SrA.Sr
+    $cat = $SrA.Category
+    $dir = $sr.DirectionLabel
+    $sys = if ($sr.ConnectedSystemName) { $sr.ConnectedSystemName } else { $sr.ConnectedSystem }
+
+    $shortRec=''; $shortJust=''; $fullRec=$null; $feas=$null
+    switch ($cat) {
+        'MPR-Triggered' {
+            $mprList = ($SrA.TriggeringMprs | Select-Object -First 5 | ForEach-Object { "'$($_.DisplayName)'" }) -join ', '
+            $shortRec = "Migrate with parent MPR(s) — see Migration Pattern recommendation"
+            $shortJust = "This SR is triggered by MPR(s) [$mprList] via AddToSyncRuleScope. Its provisioning logic and attribute flows migrate together with the parent's LCW + Access Package design."
+            $feas = Test-EntraFeasibility -TemplateId 'LCW' -Context @{ TargetObjectType=$sr.MetaverseObjectType }
+            $fullRec = New-FullRec -Title 'Migrate with parent MPR(s)' -Description (Build-SyncRuleNarrative -SrAnalysis $SrA) -Template 'SR-MPR-Bound' -Steps @(
+                "1. This SR is bound to MPR(s): $mprList. Do NOT migrate it in isolation — follow the parent MPR's full recommendation.",
+                "2. The attribute flow table below maps each MIM flow rule to its Entra equivalent (direct mapping, expression, constant, scoping). Apply those mappings in the target Enterprise App provisioning configuration created by the parent MPR's plan.",
+                "3. For inbound flows: configure on Entra Connect / Cloud Sync / Inbound Provisioning API as appropriate.",
+                "4. For outbound flows: configure on the Enterprise App provisioning blade or via ECMA Connector Host."
+            ) -Details @("Connected system: $sys ($($sr.ConnectedObjectType)). Metaverse: $($sr.MetaverseObjectType).") -Limitations $feas.Limitations
+        }
+        'WF-Triggered' {
+            $shortRec = "WF-triggered but no MPR found — verify"
+            $shortJust = "Workflow references this SR via AddToSyncRuleScope but no MPR resolves to those workflows. Verify if WF is reachable."
+            $feas = @{ Feasibility='Partial'; Limitations=@('Orphaned trigger chain — verify usage before retiring.'); Adjustments=@() }
+            $fullRec = New-FullRec -Title 'Unresolved trigger chain — verify' -Description (Build-SyncRuleNarrative -SrAnalysis $SrA) -Template 'SR-Unresolved' -Steps @(
+                "1. A workflow references this SR but no enabled MPR triggers that workflow.",
+                "2. Confirm with stakeholders if the WF is invoked by other means (out-of-band, scheduled, manually) before deciding to retire.",
+                "3. If still required, migrate per the WF's known invocation pattern."
+            ) -Details @() -Limitations $feas.Limitations
+        }
+        'Baseline-Fabric' {
+            if ($dir -match 'Outbound' -and $sys -match 'AD|ActiveDirectory') {
+                $shortRec = "Entra Connect Sync outbound rule (write-back to AD)"
+                $shortJust = "Baseline outbound SR pushing metaverse changes to on-prem AD. Map to Entra Connect outbound rule (Cloud Sync does NOT support writeback)."
+                $feas = Test-EntraFeasibility -TemplateId 'ConnectSync' -Context @{}
+            }
+            elseif ($dir -match 'Outbound') {
+                $shortRec = "Enterprise App SCIM provisioning attribute mappings ($sys)"
+                $shortJust = "Baseline outbound provisioning to '$sys'. Map to Enterprise App provisioning."
+                $feas = Test-EntraFeasibility -TemplateId 'Provisioning' -Context @{}
+            }
+            elseif ($dir -match 'Inbound' -and $sys -match 'AD|ActiveDirectory') {
+                $shortRec = "Entra Connect Sync inbound rule (AD → Entra)"
+                $shortJust = "Baseline AD import. Map to Entra Connect Sync inbound rule."
+                $feas = Test-EntraFeasibility -TemplateId 'ConnectSync' -Context @{}
+            }
+            elseif ($dir -match 'Inbound') {
+                $shortRec = "Inbound Provisioning API SCIM mapping (from $sys)"
+                $shortJust = "Baseline inbound from HR/external. Map to Inbound Provisioning API attribute mappings."
+                $feas = Test-EntraFeasibility -TemplateId 'Provisioning' -Context @{}
+            }
+            else {
+                $shortRec = "Baseline sync fabric — review direction and map to Provisioning/Connect"
+                $shortJust = "SR runs independent of MPRs."
+                $feas = @{ Feasibility='Partial'; Limitations=@(); Adjustments=@() }
+            }
+            $fullRec = New-FullRec -Title 'Baseline sync fabric migration' -Description (Build-SyncRuleNarrative -SrAnalysis $SrA) -Template 'SR-Baseline' -Steps @(
+                "1. This SR runs as part of the baseline sync schedule (not gated by MPRs).",
+                "2. TARGET ENTRA CAPABILITY: $shortRec",
+                "3. Object scope: '$($sr.ConnectedObjectType)' ↔ '$($sr.MetaverseObjectType)'.",
+                "4. Join key(s): $($sr.RelationshipCriteria) — replicate as matching criteria in the Entra connector configuration.",
+                $(if ($sr.ConnectorFilter) { "5. Connector filter scope: $($sr.ConnectorFilter) — port to Entra Connect rule scoping or provisioning Scoping Filter." } else { "5. No connector filter; full object scope." }),
+                "6. ATTRIBUTE FLOWS: see the flow rule table below; each row carries its Entra-side mapping recommendation."
+            ) -Details @("Connected system: $sys.", "Object types: CS=$($sr.ConnectedObjectType), MV=$($sr.MetaverseObjectType).", "Flow rule count: $($sr.FlowRuleCount)") -Limitations $feas.Limitations
+        }
+        'Filter-Based-Outbound' {
+            $shortRec = "Dynamic Group + Enterprise App provisioning scoping"
+            $shortJust = "Outbound filter-based SR — membership determined by attribute filter. Map to Dynamic Group used as App assignment scope."
+            $feas = Test-EntraFeasibility -TemplateId 'DynGroup' -Context @{ TargetObjectType=$sr.MetaverseObjectType }
+            $fullRec = New-FullRec -Title 'Filter-Based Outbound → Dynamic Group + App Provisioning' -Description (Build-SyncRuleNarrative -SrAnalysis $SrA) -Template 'SR-FilterBased' -Steps @(
+                "1. This SR uses `msidmOutboundIsFilterBased=True` — membership in the connected system is determined dynamically by an attribute filter.",
+                "2. Outbound scoping filter: $($sr.OutboundScopingFilter)",
+                "3. CREATE DYNAMIC GROUP in Entra with rule translated from the scoping filter.",
+                "4. ASSIGN the corresponding Enterprise App to that Dynamic Group with 'Provision On-Demand' enabled.",
+                "5. Configure provisioning attribute mappings from the flow rule table below."
+            ) -Details @("Scoping filter: $($sr.OutboundScopingFilter)") -Limitations $feas.Limitations
+        }
+        default {
+            $shortRec = "Unused — candidate for retirement"
+            $shortJust = "No MPR or WF references this SR."
+            $feas = @{ Feasibility='N/A'; Limitations=@(); Adjustments=@() }
+            $fullRec = New-FullRec -Title 'Unused — Retire' -Description (Build-SyncRuleNarrative -SrAnalysis $SrA) -Template 'SR-Unused' -Steps @(
+                "1. No MPR or workflow references this SR; verify it isn't run-on-demand before retiring.",
+                "2. If unused, omit from migration."
+            ) -Details @() -Limitations @()
+        }
+    }
+    $conf = switch ($feas.Feasibility) { 'Direct' { 'Direct Equivalent' } 'Partial' { 'Partial Equivalent' } 'Gap' { 'No Native Equivalent' } 'N/A' { 'N/A' } default { 'Review' } }
+    return @{ Short=$shortRec; Just=$shortJust; Conf=$conf; FullRec=$fullRec; Feasibility=$feas; Category=$cat }
+}
+
+
+# --- Apply (build analyses + attach recommendations) ---
+
+# ---------- 6.D — Apply: build analyses and attach recommendations ----------
+
+# Normalize DirectionLabel on SRs (used throughout composers/narratives)
+foreach ($sr in $syncRules) {
+    if (-not ($sr.PSObject.Properties.Name -contains 'DirectionLabel')) {
+        $dl = if ($sr.Direction -eq '0' -or $sr.Direction -eq 'Inbound') { 'Inbound' }
+              elseif ($sr.Direction -eq '1' -or $sr.Direction -eq 'Outbound') { 'Outbound' }
+              else { 'Bidirectional' }
+        $sr | Add-Member -NotePropertyName DirectionLabel -NotePropertyValue $dl -Force
+    }
+}
+
+# Build relationship maps NOW (Phase 6) so MPR analysis can use them
+$wfGuidToMprs = @{}
+$setGuidToMprs = @{}
+$srNameToMprs = @{}    # SR display name -> MPRs that ultimately reference it via WF
+$srNameToWfs  = @{}    # SR display name -> WFs that reference it
+$srGuidToMprs = @{}
+$srGuidToWfs  = @{}
+
+foreach ($m in $customMprs) {
+    $wfGuids = @()
+    if ($m.ActionWorkflows)         { $wfGuids += $m.ActionWorkflows -split '\|' | ForEach-Object { ($_.Trim()) -replace 'urn:uuid:','' } | Where-Object { $_ } }
+    if ($m.AuthorizationWorkflows)  { $wfGuids += $m.AuthorizationWorkflows -split '\|' | ForEach-Object { ($_.Trim()) -replace 'urn:uuid:','' } | Where-Object { $_ } }
+    if ($m.AuthenticationWorkflows) { $wfGuids += $m.AuthenticationWorkflows -split '\|' | ForEach-Object { ($_.Trim()) -replace 'urn:uuid:','' } | Where-Object { $_ } }
+    foreach ($wg in $wfGuids) {
+        if (-not $wfGuidToMprs.ContainsKey($wg)) { $wfGuidToMprs[$wg] = [System.Collections.Generic.List[object]]::new() }
+        $wfGuidToMprs[$wg].Add($m)
+    }
+    foreach ($field in @('PrincipalSet','ResourceCurrentSet','ResourceFinalSet')) {
+        $val = $m.$field
+        if ($val) {
+            $sg = ($val -replace 'urn:uuid:','').Trim()
+            if ($sg) {
+                if (-not $setGuidToMprs.ContainsKey($sg)) { $setGuidToMprs[$sg] = [System.Collections.Generic.List[object]]::new() }
+                $setGuidToMprs[$sg].Add($m)
+            }
+        }
+    }
+}
+foreach ($w in $customWfs) {
+    if ($w.SyncRuleRefs) {
+        $refs = $w.SyncRuleRefs -split '\|' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+        foreach ($r in $refs) {
+            if (-not $srNameToWfs.ContainsKey($r)) { $srNameToWfs[$r] = [System.Collections.Generic.List[object]]::new() }
+            $srNameToWfs[$r].Add($w)
+            # Resolve to GUID if possible
+            $srObj = $syncRules | Where-Object { $_.DisplayName -eq $r -or $_.ObjectGuid -eq $r } | Select-Object -First 1
+            if ($srObj) {
+                if (-not $srGuidToWfs.ContainsKey($srObj.ObjectGuid)) { $srGuidToWfs[$srObj.ObjectGuid] = [System.Collections.Generic.List[object]]::new() }
+                if ($srGuidToWfs[$srObj.ObjectGuid].IndexOf($w) -lt 0) { $srGuidToWfs[$srObj.ObjectGuid].Add($w) }
+            }
+        }
+    }
+}
+# Map MPRs to SRs through WFs
+foreach ($srGuid in $srGuidToWfs.Keys) {
+    foreach ($w in $srGuidToWfs[$srGuid]) {
+        if ($wfGuidToMprs.ContainsKey($w.ObjectGuid)) {
+            if (-not $srGuidToMprs.ContainsKey($srGuid)) { $srGuidToMprs[$srGuid] = [System.Collections.Generic.List[object]]::new() }
+            foreach ($mm in $wfGuidToMprs[$w.ObjectGuid]) {
+                if ($srGuidToMprs[$srGuid].IndexOf($mm) -lt 0) { $srGuidToMprs[$srGuid].Add($mm) }
+            }
+        }
+    }
+}
+
+Write-Host "  Built relationship maps: $($wfGuidToMprs.Count) WF→MPR, $($setGuidToMprs.Count) Set→MPR, $($srGuidToMprs.Count) SR→MPR"
+
+# ---------- Build MPR analyses ----------
+$mprAnalyses = New-Object System.Collections.Generic.List[object]
+foreach ($m in $customMprs) {
+    $relWfsAction = @()
+    $relWfsAuthZ  = @()
+    $relWfsAuthN  = @()
+    if ($m.ActionWorkflows)         { $relWfsAction = Resolve-WorkflowsFromGuidString $m.ActionWorkflows }
+    if ($m.AuthorizationWorkflows)  { $relWfsAuthZ  = Resolve-WorkflowsFromGuidString $m.AuthorizationWorkflows }
+    if ($m.AuthenticationWorkflows) { $relWfsAuthN  = Resolve-WorkflowsFromGuidString $m.AuthenticationWorkflows }
+
+    # Sync rules from Action WFs (via SyncRuleRefs)
+    $relSrs = @()
+    foreach ($w in $relWfsAction) {
+        if ($w.SyncRuleRefs) {
+            foreach ($r in ($w.SyncRuleRefs -split '\|' | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
+                $srObj = $syncRules | Where-Object { $_.DisplayName -eq $r -or $_.ObjectGuid -eq $r } | Select-Object -First 1
+                if ($srObj -and ($relSrs | Where-Object { $_.ObjectGuid -eq $srObj.ObjectGuid }).Count -eq 0) {
+                    $relSrs += $srObj
                 }
             }
         }
     }
-    foreach ($mpr in $authzMprs) {
-        if ($mpr.AuthorizationWorkflows) {
-            foreach ($wg in ($mpr.AuthorizationWorkflows -split '\|' | ForEach-Object { $_.Trim() -replace 'urn:uuid:','' } | Where-Object { $_ })) {
-                if ($guidToName.ContainsKey($wg)) { $relatedAuthzNames += $guidToName[$wg] }
-            }
-        }
+
+    $prinObj = Resolve-SetObj $m.PrincipalSet
+    $resCurr = Resolve-SetObj $m.ResourceCurrentSet
+    $resFin  = Resolve-SetObj $m.ResourceFinalSet
+    $relSets = @($prinObj, $resCurr, $resFin) | Where-Object { $_ }
+
+    $analysis = [PSCustomObject]@{
+        Mpr = $m
+        RelWfs = [PSCustomObject]@{ Action=$relWfsAction; AuthZ=$relWfsAuthZ; AuthN=$relWfsAuthN }
+        RelSyncRules = $relSrs
+        PrincipalSetObj = $prinObj
+        ResourceCurrentSetObj = $resCurr
+        ResourceFinalSetObj = $resFin
+        RelSets = $relSets
+        TargetObjectKind = $null
+        Patterns = @()
+        Narrative = ''
+        RelatedMprsSharingScope = @()
     }
-    $wfActivitiesText = ($relatedWfInfo | ForEach-Object { $_.Activities } | Where-Object { $_ } | Select-Object -Unique) -join ', '
-    $srTargetsText = if ($relatedSrTargets.Count -gt 0) { ($relatedSrTargets | ForEach-Object { "'$($_.Name)' -> $($_.ConnectedSystem) ($($_.ConnectedObjectType))" }) -join '; ' } else { '' }
+    $analysis.TargetObjectKind = Get-MprTargetObjectKind -MprAnalysis $analysis
 
-    # Collect attributes granted by permission MPRs
-    $grantedAttrs = ($grantMprs | ForEach-Object { $_.ActionParameters } | Where-Object { $_ }) -join ', '
-    $customGrantedAttrs = @(); $builtinGrantedAttrs = @()
-    if ($grantedAttrs) {
-        foreach ($attr in ($grantedAttrs -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
-            $isCustom = $schemaRows | Where-Object { $_.AttributeName -eq $attr -and $_.DeltaConfidence -match 'Custom' } | Select-Object -First 1
-            if ($isCustom) { $customGrantedAttrs += $attr } else { $builtinGrantedAttrs += $attr }
-        }
-    }
+    # Classify patterns
+    $script:_currentMprTargetKind = $analysis.TargetObjectKind
+    $analysis.Patterns = @(Get-MprPatterns -Mpr $m -RelWfs $analysis.RelWfs)
 
-    # Helper: translate XPath to dynamic rule
-    $dynRule = ''
-    if ($cleanFilter -match '/Person\[(.+)\]') {
-        $predicate = $Matches[1]
-        $dynRule = $predicate -replace '=\s*"([^"]*)"',' -eq "$1"' -replace '!=\s*"([^"]*)"',' -ne "$1"' -replace 'starts-with\((\w+),\s*"([^"]*)"\)','($1 -startsWith "$2")' -replace 'contains\((\w+),\s*"([^"]*)"\)','($1 -contains "$2")'
-        $dynRule = $dynRule -replace '\band\b',' -and ' -replace '\bor\b',' -or '
-        $dynRule = "(user.$dynRule)"
-    }
+    # Build narrative
+    $analysis.Narrative = Build-MprNarrative -A $analysis
 
-    # Helper: resolve principal set names from grant MPRs
-    $grantRequestorNames = ($grantMprs | ForEach-Object { $prG = ($_.PrincipalSet -replace 'urn:uuid:','').Trim(); if ($prG -and $guidToName.ContainsKey($prG)) { $guidToName[$prG] } else { '(unknown)' } } | Select-Object -Unique) -join ', '
+    $mprAnalyses.Add($analysis)
+}
 
-    # --- Build MPR usage summary ---
-    $mprUsageLines = @()
-    if ($grantMprs.Count -gt 0) { $mprUsageLines += "PERMISSION GRANTS ($($grantMprs.Count)): $(($grantMprs | ForEach-Object { "'$($_.DisplayName)' grants $($_.ActionType) on [$($_.ActionParameters)]" }) -join '; ')" }
-    if ($actionWfMprs.Count -gt 0) { $mprUsageLines += "ACTION WORKFLOWS ($($actionWfMprs.Count)): $(($relatedWfInfo | ForEach-Object { "'$($_.Name)' ($($_.Activities)) via MPR '$($_.MprName)'" }) -join '; ')" }
-    if ($authzMprs.Count -gt 0) { $mprUsageLines += "APPROVAL ($($authzMprs.Count)): $(($authzMprs | ForEach-Object { "'$($_.DisplayName)'" }) -join ', ') requires approval via $($relatedAuthzNames -join ', ')" }
-    if ($principalOnlyMprs.Count -gt 0) { $mprUsageLines += "AS REQUESTOR SCOPE ($($principalOnlyMprs.Count)): $(($principalOnlyMprs | ForEach-Object { $rn = ($_.ResourceCurrentSet -replace 'urn:uuid:','').Trim(); $rnN = if($guidToName.ContainsKey($rn)){$guidToName[$rn]}else{$rn}; "'$($_.DisplayName)' targets '$rnN'" }) -join '; ')" }
-    $mprUsageSummary = if ($mprUsageLines.Count -gt 0) { $mprUsageLines -join '. ' } else { 'Not referenced by any custom MPR.' }
-
-    # --- ROUTE RECOMMENDATION based on dominant MPR usage ---
-    if ($targetObjType -notin @('Person','Group','user','Computer') -and $targetObjType -match '^Msc|^Custom|^[A-Z][a-z]') {
-        # Non-standard object type -> Custom UI
-        $s | Add-Member -NotePropertyName Recommendation -NotePropertyValue 'Custom UI (Power Platform)' -Force
-        $s | Add-Member -NotePropertyName Justification -NotePropertyValue "Targets custom object type '$targetObjType'. No Entra equivalent. $mprUsageSummary" -Force
-        $s | Add-Member -NotePropertyName Confidence -NotePropertyValue 'No Native Equivalent' -Force
-        $s | Add-Member -NotePropertyName FullRec -NotePropertyValue (New-FullRec -Title "Custom Power Platform UI for '$targetObjType' Objects" -Description $setDesc -Steps @(
-            "1. CURRENT STATE: Set '$($s.DisplayName)' filters objects of type '$targetObjType' (XPath: $cleanFilter)."
-            "2. CROSS-COMPONENT ANALYSIS: $mprUsageSummary"
-            "3. Since '$targetObjType' has no Entra equivalent, build a Power Apps canvas app connected to Dataverse or Azure SQL."
-            "4. $(if($grantMprs.Count -gt 0){"$($grantMprs.Count) MPR(s) grant attribute access [$grantedAttrs] to requestors [$grantRequestorNames]. Implement equivalent RBAC roles in the Power App."}else{'No permission grants reference this Set.'})"
-            "5. $(if($actionWfMprs.Count -gt 0){"$($actionWfMprs.Count) MPR(s) trigger workflows ($wfActivitiesText). Implement as Power Automate flows behind the app.$(if($srTargetsText){" SR targets: $srTargetsText."}else{''})"}else{'No action workflows reference this Set.'})"
-            "6. $(if($relatedAuthzNames.Count -gt 0){"Approval is required via '$($relatedAuthzNames -join ', ')'. Add Power Automate Approvals in the app."}else{'No approval workflows reference this Set.'})"
-        ) -Details @(
-            "Object type: $targetObjType. Filter: $cleanFilter"
-            "MPR usage: $mprUsageSummary"
-        ) -Template 'CustomUI') -Force
-
-    } elseif ($actionWfMprs.Count -gt 0) {
-        # Set used in MPRs that trigger Action Workflows -> LCW scope
-        $s | Add-Member -NotePropertyName Recommendation -NotePropertyValue 'Lifecycle Workflow Scope (Execution Condition)' -Force
-        $s | Add-Member -NotePropertyName Justification -NotePropertyValue "Used in $($actionWfMprs.Count) MPR(s) with action WFs ($wfActivitiesText). Becomes LCW execution condition." -Force
-        $s | Add-Member -NotePropertyName Confidence -NotePropertyValue 'Partial Equivalent' -Force
-        $s | Add-Member -NotePropertyName FullRec -NotePropertyValue (New-FullRec -Title 'Use as Lifecycle Workflow Execution Condition' -Description $setDesc -Steps @(
-            "1. CURRENT STATE: Set '$($s.DisplayName)' (filter: $cleanFilter) scopes $($actionWfMprs.Count) MPR(s) that trigger action workflows."
-            "2. CROSS-COMPONENT ANALYSIS: $($mprUsageLines -join "`n   ")"
-            "3. WORKFLOW ACTIVITIES triggered from this scope: $wfActivitiesText.$(if($srTargetsText) { " Provisioning targets: $srTargetsText." } else { '' })"
-            "4. LCW EXECUTION CONDITION: $(if($dynRule){"Translate the Set filter to: $dynRule"}else{"Translate XPath '$cleanFilter' to Entra dynamic rule syntax."})"
-            "5. Create Lifecycle Workflow(s) scoped by this execution condition. Map each WF activity: UpdateResources->Graph PATCH, SendEmail->Email task, AddToSyncRuleScope->Access Package assignment."
-            $(if($relatedAuthzNames.Count -gt 0){"6. $($relatedAuthzNames.Count) approval workflow(s) also reference this scope ($($relatedAuthzNames -join ', ')). Add an approval step in the Access Package policy."}else{"6. No approval workflows reference this scope — no AP approval needed."})
-        ) -Details @(
-            "Original XPath: $cleanFilter. Attributes: $(if($s.ReferencedAttributes){$s.ReferencedAttributes}else{'none detected'})."
-            "Related workflows: $(($relatedWfInfo | ForEach-Object { "'$($_.Name)' ($($_.Activities))" }) -join ', ')"
-            $(if($srTargetsText) { "Sync Rule targets: $srTargetsText" } else { '' })
-        ) -Template 'LCW') -Force
-
-    } elseif ($grantMprs.Count -gt 0 -and $targetObjType -in @('Person','user')) {
-        # Set used in MPRs that grant permissions on Person/User
-        if ($customGrantedAttrs.Count -gt 0) {
-            # Custom attributes -> Custom Security Attributes with scoped RBAC
-            $s | Add-Member -NotePropertyName Recommendation -NotePropertyValue 'Custom Security Attributes (scoped RBAC)' -Force
-            $s | Add-Member -NotePropertyName Justification -NotePropertyValue "Grants permission on custom attrs [$($customGrantedAttrs -join ', ')] to [$grantRequestorNames]. Use CSA + Attribute Assignment Administrator." -Force
-            $s | Add-Member -NotePropertyName Confidence -NotePropertyValue 'Partial Equivalent' -Force
-            $s | Add-Member -NotePropertyName FullRec -NotePropertyValue (New-FullRec -Title 'Custom Security Attributes with Scoped RBAC' -Description $setDesc -Steps @(
-                "1. CURRENT STATE: Set '$($s.DisplayName)' (filter: $cleanFilter) scopes $($grantMprs.Count) MPR(s) granting permissions on CUSTOM attributes: [$($customGrantedAttrs -join ', ')]."
-                "2. CROSS-COMPONENT ANALYSIS: $(($grantMprs | ForEach-Object { $prG = ($_.PrincipalSet -replace 'urn:uuid:','').Trim(); $pN = if($guidToName.ContainsKey($prG)){$guidToName[$prG]}else{'?'}; "'$($_.DisplayName)' allows $($_.ActionType) on [$($_.ActionParameters)] by '$pN'" }) -join '; ')"
-                "3. CREATE CUSTOM SECURITY ATTRIBUTE SET in Entra ID for: $($customGrantedAttrs -join ', ')."
-                "4. ASSIGN RBAC: Grant 'Attribute Assignment Administrator' role to requestor group(s) [$grantRequestorNames], scoped to the custom attribute set."
-                "5. $(if($builtinGrantedAttrs.Count -gt 0){"BUILT-IN ATTRIBUTES also granted: [$($builtinGrantedAttrs -join ', ')]. For these, create an Administrative Unit $(if($s.MembershipType -eq 'Criteria-based' -and $dynRule){"with dynamic rule: $dynRule"}else{"matching this Set's membership"}) and assign scoped User Administrator role."}else{'All granted attributes are custom — CSA covers all permissions.'})"
-            ) -Details @(
-                "Custom attributes: $($customGrantedAttrs -join ', '). Built-in: $(if($builtinGrantedAttrs.Count -gt 0){$builtinGrantedAttrs -join ', '}else{'none'})."
-                "Permission MPRs: $(($grantMprs | ForEach-Object { $_.DisplayName }) -join ', '). Requestors: $grantRequestorNames."
-            ) -Template 'CSA') -Force
-        } else {
-            # Only built-in attributes -> Administrative Units
-            $s | Add-Member -NotePropertyName Recommendation -NotePropertyValue 'Administrative Unit (scoped roles)' -Force
-            $s | Add-Member -NotePropertyName Justification -NotePropertyValue "Grants permission on built-in attrs [$grantedAttrs] to [$grantRequestorNames]. Use AU with scoped User Administrator." -Force
-            $s | Add-Member -NotePropertyName Confidence -NotePropertyValue 'Partial Equivalent' -Force
-            $s | Add-Member -NotePropertyName FullRec -NotePropertyValue (New-FullRec -Title 'Administrative Unit with Scoped Directory Roles' -Description $setDesc -Steps @(
-                "1. CURRENT STATE: Set '$($s.DisplayName)' (filter: $cleanFilter) scopes $($grantMprs.Count) MPR(s) granting built-in attributes: [$grantedAttrs]."
-                "2. CROSS-COMPONENT ANALYSIS: $(($grantMprs | ForEach-Object { $prG = ($_.PrincipalSet -replace 'urn:uuid:','').Trim(); $pN = if($guidToName.ContainsKey($prG)){$guidToName[$prG]}else{'?'}; "'$($_.DisplayName)' allows $($_.ActionType) on [$($_.ActionParameters)] by '$pN'" }) -join '; ')"
-                "3. CREATE ADMINISTRATIVE UNIT: $(if($s.MembershipType -eq 'Criteria-based' -and $dynRule){"Dynamic AU with rule: $dynRule."}elseif($s.MembershipType -eq 'Criteria-based'){"Dynamic AU — translate filter '$cleanFilter' to membership rule."}else{"Static AU — assign members matching the original Set."})"
-                "4. ASSIGN SCOPED ROLES: Grant 'User Administrator' to requestor group(s) [$grantRequestorNames], scoped to this AU."
-            ) -Details @(
-                "Granted attributes: $grantedAttrs. Requestors: $grantRequestorNames."
-                "Permission MPRs: $(($grantMprs | ForEach-Object { $_.DisplayName }) -join ', ')."
-            ) -Template 'AU') -Force
-        }
-
-    } elseif ($grantMprs.Count -gt 0 -and $targetObjType -notin @('Person','user')) {
-        # Grants on non-User objects (Group, etc.) -> Custom UI via Power Platform
-        $s | Add-Member -NotePropertyName Recommendation -NotePropertyValue "Custom UI (Power Platform) for $targetObjType" -Force
-        $s | Add-Member -NotePropertyName Justification -NotePropertyValue "Grants permission on '$targetObjType' attrs [$grantedAttrs] to [$grantRequestorNames]. Entra scoped roles don't cover this." -Force
-        $s | Add-Member -NotePropertyName Confidence -NotePropertyValue 'No Native Equivalent' -Force
-        $s | Add-Member -NotePropertyName FullRec -NotePropertyValue (New-FullRec -Title "Custom Power Platform UI for $targetObjType Permissions" -Description $setDesc -Steps @(
-            "1. CURRENT STATE: Set '$($s.DisplayName)' (filter: $cleanFilter) scopes $($grantMprs.Count) MPR(s) granting permissions on '$targetObjType' objects for: [$grantedAttrs]."
-            "2. CROSS-COMPONENT ANALYSIS: $(($grantMprs | ForEach-Object { "'$($_.DisplayName)' allows $($_.ActionType) on [$($_.ActionParameters)]" }) -join '; ')"
-            "3. Entra scoped roles do not cover granular attribute permissions on '$targetObjType'. Build a Power Apps canvas app with Graph API."
-            "4. Implement RBAC matching original requestor scope: $grantRequestorNames."
-            "5. $(if($relatedAuthzNames.Count -gt 0){"Add Power Automate Approvals for the $($authzMprs.Count) MPR(s) requiring authorization via: $($relatedAuthzNames -join ', ')."}else{'No approval workflows are needed.'})"
-        ) -Details @(
-            "Object type: $targetObjType. Attributes: $grantedAttrs. Requestors: $grantRequestorNames."
-            "Permission MPRs: $(($grantMprs | ForEach-Object { $_.DisplayName }) -join ', ')."
-        ) -Template 'CustomUI') -Force
-
-    } elseif ($authzMprs.Count -gt 0) {
-        # Set used in MPRs with approval workflows
-        $s | Add-Member -NotePropertyName Recommendation -NotePropertyValue 'Access Package (requestor/resource scope)' -Force
-        $s | Add-Member -NotePropertyName Justification -NotePropertyValue "Used in $($authzMprs.Count) MPR(s) with approval WFs ($($relatedAuthzNames -join ', ')). Becomes AP scope." -Force
-        $s | Add-Member -NotePropertyName Confidence -NotePropertyValue 'Direct Equivalent' -Force
-        $s | Add-Member -NotePropertyName FullRec -NotePropertyValue (New-FullRec -Title 'Access Package Scope (Approval-Governed)' -Description $setDesc -Steps @(
-            "1. CURRENT STATE: Set '$($s.DisplayName)' (filter: $cleanFilter) is used in $($authzMprs.Count) MPR(s) requiring approval: $(($authzMprs | ForEach-Object { "'$($_.DisplayName)'" }) -join ', ')."
-            "2. APPROVAL WORKFLOWS: $($relatedAuthzNames -join ', '). These define the approval logic to replicate."
-            "3. CREATE ACCESS PACKAGE: $(if($s.MembershipType -eq 'Criteria-based' -and $dynRule){"Create a Dynamic Group with rule: $dynRule. Use as requestor scope or resource scope in the AP."}elseif($s.MembershipType -eq 'Criteria-based'){"Create a Dynamic Group matching filter '$cleanFilter' for AP scope."}else{"Create a static group with same members for AP scope."})"
-            "4. APPROVAL POLICY: Replicate approval from '$($relatedAuthzNames -join ', ')' as AP approval stages (manager, resource owner, or specific group)."
-            '5. Enable access reviews for periodic validation. Set expiration for time-bound access.'
-        ) -Details @(
-            "Authorization MPRs: $(($authzMprs | ForEach-Object { $_.DisplayName }) -join ', '). Approval WFs: $($relatedAuthzNames -join ', ')."
-            "Filter: $(if($cleanFilter){$cleanFilter}else{'(manual membership)'})"
-        ) -Template 'AP') -Force
-
-    } elseif ($mprsAsTransition.Count -gt 0) {
-        # Set Transition MPRs with no action WFs -> Dynamic Group
-        $s | Add-Member -NotePropertyName Recommendation -NotePropertyValue 'Dynamic Security Group' -Force
-        $s | Add-Member -NotePropertyName Justification -NotePropertyValue "Used in $($mprsAsTransition.Count) Set Transition MPR(s) with no action WFs. Replace with Dynamic Group." -Force
-        $s | Add-Member -NotePropertyName Confidence -NotePropertyValue 'Direct Equivalent' -Force
-        $s | Add-Member -NotePropertyName FullRec -NotePropertyValue (New-FullRec -Title 'Dynamic Security Group (replaces Set Transition scope)' -Description $setDesc -Steps @(
-            "1. CURRENT STATE: Set '$($s.DisplayName)' (filter: $cleanFilter) is used in $($mprsAsTransition.Count) Set Transition MPR(s): $(($mprsAsTransition | ForEach-Object { "'$($_.DisplayName)'" }) -join ', '). No action workflows — pure scope gate."
-            "2. DYNAMIC GROUP RULE: $(if($dynRule){"$dynRule"}else{"Translate XPath '$cleanFilter' to Entra dynamic membership rule."})"
-            '3. Create a Dynamic Security Group in Entra ID with the rule above.'
-            '4. Assign downstream access or roles to this Dynamic Group (replaces the implicit scope).'
-            '5. Validate membership count matches the MIM Set population before cutover.'
-        ) -Details @(
-            "Original XPath: $cleanFilter. Transition MPRs: $(($mprsAsTransition | ForEach-Object { $_.DisplayName }) -join ', ')."
-        ) -Template 'DynGroup') -Force
-
-    } elseif ($principalOnlyMprs.Count -gt 0) {
-        # Set only used as Principal (requestor) scope -> Security Group for role assignment
-        $s | Add-Member -NotePropertyName Recommendation -NotePropertyValue 'Security Group (requestor scope)' -Force
-        $s | Add-Member -NotePropertyName Justification -NotePropertyValue "Used as requestor scope in $($principalOnlyMprs.Count) MPR(s). Convert to Security Group for Entra role assignment." -Force
-        $s | Add-Member -NotePropertyName Confidence -NotePropertyValue 'Direct Equivalent' -Force
-        $targetMprsSummary = ($principalOnlyMprs | ForEach-Object { $rn = ($_.ResourceCurrentSet -replace 'urn:uuid:','').Trim(); $rnN = if($guidToName.ContainsKey($rn)){$guidToName[$rn]}else{'?'}; "'$($_.DisplayName)' (targets '$rnN')" }) -join '; '
-        $s | Add-Member -NotePropertyName FullRec -NotePropertyValue (New-FullRec -Title 'Security Group for Requestor Scope' -Description $setDesc -Steps @(
-            "1. CURRENT STATE: Set '$($s.DisplayName)' (filter: $(if($cleanFilter){$cleanFilter}else{'manual membership'})) defines WHO can perform operations. Principal Set in $($principalOnlyMprs.Count) MPR(s): $targetMprsSummary"
-            "2. $(if($s.MembershipType -eq 'Criteria-based' -and $dynRule){"Create a Dynamic Security Group with rule: $dynRule."}elseif($s.MembershipType -eq 'Criteria-based'){"Create a Dynamic Security Group matching filter '$cleanFilter'."}else{"Create a static Security Group and assign the same members."})"
-            '3. Use this group for Entra role assignments (scoped to AUs if needed), Access Package requestor policies, or Conditional Access targeting.'
-        ) -Details @(
-            "Filter: $(if($cleanFilter){$cleanFilter}else{'(manual membership)'}). Principal in MPRs: $(($principalOnlyMprs | ForEach-Object { $_.DisplayName }) -join ', ')."
-        ) -Template 'Group') -Force
-
-    } else {
-        # Fallback — Set not referenced by any MPR
-        $s | Add-Member -NotePropertyName Recommendation -NotePropertyValue $(if($s.MembershipType -eq 'Criteria-based'){'Dynamic Security Group (standalone)'}else{'Static Security Group (standalone)'}) -Force
-        $s | Add-Member -NotePropertyName Justification -NotePropertyValue "Not referenced by any active MPR. $(if($s.MembershipType -eq 'Criteria-based' -and $dynRule){"Dynamic rule: $dynRule."}elseif($cleanFilter){"Filter: $($cleanFilter.Substring(0,[Math]::Min(80,$cleanFilter.Length)))."}else{'Manual membership — evaluate for retirement.'})" -Force
-        $s | Add-Member -NotePropertyName Confidence -NotePropertyValue 'Review' -Force
-        $s | Add-Member -NotePropertyName FullRec -NotePropertyValue (New-FullRec -Title "$(if($s.MembershipType -eq 'Criteria-based'){'Dynamic'}else{'Static'}) Security Group (standalone)" -Description $setDesc -Steps @(
-            "1. CURRENT STATE: Set '$($s.DisplayName)' (filter: $(if($cleanFilter){$cleanFilter}else{'none — manual membership'})). NOT referenced by any active MPR — may be obsolete or used for organizational grouping only."
-            "2. $(if($s.MembershipType -eq 'Criteria-based' -and $dynRule){"DYNAMIC GROUP RULE: $dynRule"}elseif($s.MembershipType -eq 'Criteria-based'){"Translate XPath '$cleanFilter' to a dynamic group rule."}else{'Create a static Security Group if still needed, or retire this Set.'})"
-            '3. Validate whether this Set is still needed. If not referenced by MPRs, it may be obsolete.'
-        ) -Details @(
-            "Original filter: $(if($cleanFilter){$cleanFilter}else{'(no filter — manual membership)'}). Membership type: $($s.MembershipType)."
-        ) -Template 'Review') -Force
+# Related MPRs sharing scope: key = ResourceCurrentSetGuid + ActionType
+$scopeIndex = @{}
+foreach ($a in $mprAnalyses) {
+    $key = "$(($a.Mpr.ResourceCurrentSet -replace 'urn:uuid:','').Trim())|$($a.Mpr.ActionType)"
+    if (-not $scopeIndex.ContainsKey($key)) { $scopeIndex[$key] = [System.Collections.Generic.List[object]]::new() }
+    $scopeIndex[$key].Add($a)
+}
+foreach ($a in $mprAnalyses) {
+    $key = "$(($a.Mpr.ResourceCurrentSet -replace 'urn:uuid:','').Trim())|$($a.Mpr.ActionType)"
+    if ($scopeIndex.ContainsKey($key)) {
+        $a.RelatedMprsSharingScope = @($scopeIndex[$key] | Where-Object { $_.Mpr.ObjectGuid -ne $a.Mpr.ObjectGuid })
     }
 }
 
-# Sync Rule recs
-foreach ($sr in $syncRules) {
-    $maName = if ($guidToName.ContainsKey($sr.ConnectedSystem)) { $guidToName[$sr.ConnectedSystem] } else { $sr.ConnectedSystem }
-    $sr | Add-Member -NotePropertyName ConnectedSystemName -NotePropertyValue $maName -Force
-    $srDesc = "Synchronization Rule '$($sr.DisplayName)' — $(if($sr.Direction -match 'Inbound|0'){'Inbound'}else{'Outbound'}) sync between '$maName' ($($sr.ConnectedObjectType)) and MIM Metaverse ($($sr.MetaverseObjectType)). Precedence: $($sr.Precedence)."
-    if ($sr.Direction -match 'Inbound|0') {
-        if ($maName -match 'AD|Active Directory') {
-            $sr | Add-Member -NotePropertyName Recommendation -NotePropertyValue 'Entra Connect Sync / Cloud Sync' -Force
-            $sr | Add-Member -NotePropertyName Justification -NotePropertyValue 'Inbound from AD. Native cloud sync.' -Force
-            $sr | Add-Member -NotePropertyName Confidence -NotePropertyValue 'Direct Equivalent' -Force
-            $sr | Add-Member -NotePropertyName FullRec -NotePropertyValue (New-FullRec -Title 'Configure Entra Connect Cloud Sync' -Description $srDesc -Steps @(
-                '1. Deploy Entra Connect Cloud Sync agent on-premises (lightweight, auto-updating).',
-                '2. Configure inbound sync rules to match the MIM attribute flows.',
-                '3. Map source AD attributes to target Entra ID attributes in provisioning configuration.',
-                '4. Use expression builder for any transformation logic from the MIM sync rule.',
-                '5. Configure scoping filters to match the MIM SR connector filter.'
-            ) -Details @(
-                'Cloud Sync is preferred over Connect Sync for new deployments (HA, auto-update, lightweight).',
-                'For complex transformations not supported in expressions, use provisioning API with pre-processing Logic App.',
-                'Attribute flow precedence: Map MIM SR precedence to sync rule priority in Cloud Sync.'
-            ) -Template 'CloudSync') -Force
-        } else {
-            $sr | Add-Member -NotePropertyName Recommendation -NotePropertyValue 'Entra Inbound Provisioning API' -Force
-            $sr | Add-Member -NotePropertyName Justification -NotePropertyValue "Inbound from $maName. API-driven provisioning." -Force
-            $sr | Add-Member -NotePropertyName Confidence -NotePropertyValue 'Partial Equivalent' -Force
-            $sr | Add-Member -NotePropertyName FullRec -NotePropertyValue (New-FullRec -Title 'Configure Inbound Provisioning API' -Description $srDesc -Steps @(
-                "1. The MIM Sync Rule ingests data from '$maName'. Replace with API-driven inbound provisioning.",
-                '2. Create an Inbound Provisioning API configuration in Entra ID.',
-                '3. Build a Lifecycle Workflow with custom task extension (Logic App) to read from the source system and POST SCIM bulk requests.',
-                '4. Map attribute flows from the MIM SR to SCIM attribute mappings.',
-                '5. Configure matching rules (join criteria) equivalent to the MIM SR join/project rules.',
-                '6. Schedule the Logic App to run on the same cadence as the MIM MA run profile.'
-            ) -Details @(
-                'Inbound Provisioning API accepts SCIM bulk request format for user provisioning.',
-                'Logic App pattern: Recurrence trigger > Get data from source > For each > HTTP POST to provisioning API.',
-                'Supports create, update, disable operations. Attribute mappings handle transformations.'
-            ) -Template 'ProvAPI') -Force
+# ---------- Apply MPR recommendations ----------
+$mprRecCounter = 0
+foreach ($a in $mprAnalyses) {
+    $mprRecCounter++
+    try {
+        $r = New-MprRecommendation -A $a
+    } catch {
+        Write-Warning "MPR rec failed for '$($a.Mpr.DisplayName)': $_"
+        $r = @{
+            Short='Manual review (recommendation engine error)'
+            Just="Error: $_"
+            Conf='Review'
+            FullRec = New-FullRec -Title 'Manual Review' -Description $a.Narrative -Steps @('Review manually due to engine error.') -Details @() -Template 'Review' -Limitations @()
+            Feasibility = @{ Feasibility='Partial'; Limitations=@(); Adjustments=@() }
+            PatternLabel = 'Unclassified'
+            PrimaryPattern = 'P9'
+            Patterns = @('P9')
         }
+    }
+    $a.Mpr | Add-Member -NotePropertyName Recommendation -NotePropertyValue $r.Short -Force
+    $a.Mpr | Add-Member -NotePropertyName Justification -NotePropertyValue $r.Just -Force
+    $a.Mpr | Add-Member -NotePropertyName Confidence -NotePropertyValue $r.Conf -Force
+    $a.Mpr | Add-Member -NotePropertyName FullRecommendation -NotePropertyValue $r.FullRec -Force
+    $a.Mpr | Add-Member -NotePropertyName PatternIds -NotePropertyValue ($a.Patterns -join ',') -Force
+    $a.Mpr | Add-Member -NotePropertyName PatternLabel -NotePropertyValue $r.PatternLabel -Force
+    $a.Mpr | Add-Member -NotePropertyName PrimaryPattern -NotePropertyValue $r.PrimaryPattern -Force
+    $a.Mpr | Add-Member -NotePropertyName Narrative -NotePropertyValue $a.Narrative -Force
+    $a.Mpr | Add-Member -NotePropertyName FeasibilityLabel -NotePropertyValue $r.Feasibility.Feasibility -Force
+    $a.Mpr | Add-Member -NotePropertyName FeasibilityLimitations -NotePropertyValue (($r.Feasibility.Limitations) -join ' | ') -Force
+}
+Write-Host "  Applied recommendations to $mprRecCounter MPRs"
+
+# ---------- Build SR analyses + recommendations ----------
+$srAnalyses = New-Object System.Collections.Generic.List[object]
+foreach ($sr in $syncRules) {
+    $wfRefs = if ($srGuidToWfs.ContainsKey($sr.ObjectGuid)) { @($srGuidToWfs[$sr.ObjectGuid]) } else { @() }
+    $mprRefs = if ($srGuidToMprs.ContainsKey($sr.ObjectGuid)) { @($srGuidToMprs[$sr.ObjectGuid]) } else { @() }
+    $srA = [PSCustomObject]@{
+        Sr = $sr
+        TriggeringWfs = $wfRefs
+        TriggeringMprs = $mprRefs
+        Category = ''
+    }
+    $srA.Category = Classify-SyncRule -Sr $sr -WfRefCount $wfRefs.Count -MprRefCount $mprRefs.Count
+
+    # Compute per-flow Entra mappings
+    if ($sr.FlowRules) {
+        $perFlow = @()
+        foreach ($f in $sr.FlowRules) {
+            $mapping = Get-FlowRuleEntraMapping -Flow $f -SrAnalysis $srA
+            $perFlow += [PSCustomObject]@{
+                Source = $f.Source; Destination = $f.Destination
+                FlowType = $f.FlowType; IsExpression = $f.IsExpression
+                Expression = $f.Expression; Condition = $f.Condition
+                EntraFamily = $mapping.Family; EntraType = $mapping.Type; EntraNote = $mapping.Note
+            }
+        }
+        $sr | Add-Member -NotePropertyName FlowRulesWithMapping -NotePropertyValue $perFlow -Force
+    }
+
+    try {
+        $rr = New-SyncRuleRecommendation -SrA $srA
+    } catch {
+        Write-Warning "SR rec failed for '$($sr.DisplayName)': $_"
+        $rr = @{ Short='Manual review'; Just="Error: $_"; Conf='Review'; FullRec=$null; Feasibility=@{Feasibility='Partial';Limitations=@()}; Category='Unknown' }
+    }
+    $sr | Add-Member -NotePropertyName SyncRuleCategory -NotePropertyValue $srA.Category -Force
+    $sr | Add-Member -NotePropertyName Recommendation -NotePropertyValue $rr.Short -Force
+    $sr | Add-Member -NotePropertyName Justification -NotePropertyValue $rr.Just -Force
+    $sr | Add-Member -NotePropertyName Confidence -NotePropertyValue $rr.Conf -Force
+    $sr | Add-Member -NotePropertyName FullRecommendation -NotePropertyValue $rr.FullRec -Force
+    $sr | Add-Member -NotePropertyName TriggeringMprNames -NotePropertyValue (($mprRefs | ForEach-Object { $_.DisplayName }) -join ' | ') -Force
+    $sr | Add-Member -NotePropertyName TriggeringWfNames -NotePropertyValue (($wfRefs | ForEach-Object { $_.DisplayName }) -join ' | ') -Force
+    $srAnalyses.Add($srA)
+}
+Write-Host "  Applied recommendations to $($srAnalyses.Count) Sync Rules"
+
+# ---------- Build WF usage instances + derived recommendations ----------
+foreach ($w in $customWfs) {
+    $parentMprs = if ($wfGuidToMprs.ContainsKey($w.ObjectGuid)) { @($wfGuidToMprs[$w.ObjectGuid]) } else { @() }
+    $usageInstances = @()
+    foreach ($pm in $parentMprs) {
+        $phase = 'Action'
+        if ($pm.AuthorizationWorkflows -and ($pm.AuthorizationWorkflows -match $w.ObjectGuid)) { $phase = 'Authorization' }
+        elseif ($pm.AuthenticationWorkflows -and ($pm.AuthenticationWorkflows -match $w.ObjectGuid)) { $phase = 'Authentication' }
+        $usageInstances += [PSCustomObject]@{
+            MprName = $pm.DisplayName; MprComponentId = $pm.ComponentId
+            Phase = $phase; Action = $pm.ActionType
+            PrincipalSet = $(if ($pm.PrincipalSet) { $g=($pm.PrincipalSet -replace 'urn:uuid:','').Trim(); if($guidToName.ContainsKey($g)){$guidToName[$g]}else{$g} })
+            ResourceSet = $(if ($pm.ResourceCurrentSet) { $g=($pm.ResourceCurrentSet -replace 'urn:uuid:','').Trim(); if($guidToName.ContainsKey($g)){$guidToName[$g]}else{$g} })
+            Recommendation = $pm.Recommendation
+        }
+    }
+    $w | Add-Member -NotePropertyName UsageInstances -NotePropertyValue $usageInstances -Force
+
+    if ($parentMprs.Count -eq 0) {
+        $w | Add-Member -NotePropertyName Recommendation -NotePropertyValue 'No custom parent MPR — verify before retiring' -Force
+        $w | Add-Member -NotePropertyName Justification -NotePropertyValue 'No enabled custom MPR references this workflow. May be triggered by built-in MPRs, scheduled jobs, or out-of-band invocation.' -Force
+        $w | Add-Member -NotePropertyName Confidence -NotePropertyValue 'Review' -Force
+        $w | Add-Member -NotePropertyName FullRecommendation -NotePropertyValue (New-FullRec -Title 'Verify Before Retiring' -Description "Workflow '$($w.DisplayName)' (type: $($w.WorkflowType)) is not referenced by any enabled custom Management Policy Rule." -Steps @(
+            "1. Confirm with stakeholders whether this workflow is invoked by built-in MPRs, on-demand portal actions, or scheduled jobs.",
+            "2. If used: file an issue documenting the trigger and re-run the analysis with that context.",
+            "3. If unused: include in the MIM decommission checklist."
+        ) -Details @("Activities: $($w.Activities)", "References Sync Rules: $($w.SyncRuleRefs)") -Template 'Orphan-WF' -Limitations @()) -Force
     } else {
-        $sr | Add-Member -NotePropertyName Recommendation -NotePropertyValue 'Outbound Provisioning (SCIM) or LCW with custom task extension' -Force
-        $sr | Add-Member -NotePropertyName Justification -NotePropertyValue "Outbound to $maName. SCIM provisioning or LCW custom task with Logic App." -Force
-        $sr | Add-Member -NotePropertyName Confidence -NotePropertyValue 'Partial Equivalent' -Force
-        $sr | Add-Member -NotePropertyName FullRec -NotePropertyValue (New-FullRec -Title 'Configure Outbound Provisioning' -Description $srDesc -Steps @(
-            "1. The MIM Sync Rule provisions outbound to '$maName'.",
-            '2. Option A - SCIM Provisioning (if target supports SCIM):',
-            '   - Configure Enterprise App with provisioning enabled.',
-            '   - Map attributes from Entra user to target app schema.',
-            '   - Configure scoping filters matching MIM SR connector filter.',
-            '3. Option B - Lifecycle Workflow + custom task extension (for non-SCIM targets):',
-            '   - Create a LCW with trigger matching the provisioning event.',
-            '   - Add a custom task extension (Logic App) that calls the target system API.',
-            '   - Logic App actions: HTTP calls to target system, data transformation, error handling.',
-            '   - Use Managed Identity for authentication to Azure services.',
-            '4. Configure provisioning scope: Sync assigned users only, or all users matching filter.',
-            '5. Map MIM SR attribute flows to provisioning attribute mappings.'
-        ) -Details @(
-            'SCIM provisioning is preferred for SaaS apps: automatic user lifecycle, attribute mapping, on-demand provisioning.',
-            'For on-premises apps: Use Application Proxy + provisioning or the on-premises SCIM connector.',
-            "For custom APIs: Lifecycle Workflow with Logic App custom task provides full flexibility for non-standard targets.",
-            'Gallery apps often have pre-built provisioning connectors with predefined attribute mappings.'
-        ) -Template 'SCIM') -Force
+        $names = ($parentMprs | Select-Object -First 5 | ForEach-Object { "'$($_.DisplayName)'" }) -join ', '
+        $more = if ($parentMprs.Count -gt 5) { " and $($parentMprs.Count - 5) more" } else { '' }
+        $w | Add-Member -NotePropertyName Recommendation -NotePropertyValue "See parent MPR(s): $names$more" -Force
+        $w | Add-Member -NotePropertyName Justification -NotePropertyValue "This workflow is used by $($parentMprs.Count) MPR(s). Migration recommendation is owned by each parent MPR — see Usage Instances." -Force
+        # Confidence = min of all parent MPR confidences (worst case wins)
+        $confs = $parentMprs | ForEach-Object { $_.Confidence }
+        $wfConf = if ($confs -contains 'No Native Equivalent') { 'No Native Equivalent' } elseif ($confs -contains 'Partial Equivalent') { 'Partial Equivalent' } elseif ($confs -contains 'Direct Equivalent') { 'Direct Equivalent' } else { 'Review' }
+        $w | Add-Member -NotePropertyName Confidence -NotePropertyValue $wfConf -Force
+        $w | Add-Member -NotePropertyName FullRecommendation -NotePropertyValue (New-FullRec -Title 'Migrate with parent MPR(s)' -Description "Workflow '$($w.DisplayName)' is invoked from $($parentMprs.Count) MPR(s). Migration plan lives with each parent." -Steps @(
+            "1. Open each parent MPR (see Usage Instances table below) and follow its consolidated recommendation.",
+            "2. This workflow itself is NOT migrated as an independent unit — its activities become LCW tasks / Logic App actions / Access Package settings inside the parent MPR's plan."
+        ) -Details @("Activities: $($w.Activities)", "Used in $($parentMprs.Count) MPR(s)") -Template 'WF-Derived' -Limitations @()) -Force
+    }
+}
+
+# ---------- Build Set usage roles + derived recommendations ----------
+foreach ($s in $customSets) {
+    $usageRoles = @()
+    foreach ($m in $customMprs) {
+        $roles = @()
+        if ($m.PrincipalSet -and (($m.PrincipalSet -replace 'urn:uuid:','').Trim() -eq $s.ObjectGuid)) { $roles += 'Principal (WHO)' }
+        if ($m.ResourceCurrentSet -and (($m.ResourceCurrentSet -replace 'urn:uuid:','').Trim() -eq $s.ObjectGuid)) { $roles += 'Resource Current (WHAT before)' }
+        if ($m.ResourceFinalSet -and (($m.ResourceFinalSet -replace 'urn:uuid:','').Trim() -eq $s.ObjectGuid)) { $roles += 'Resource Final (WHAT after)' }
+        if ($roles.Count -gt 0) {
+            $usageRoles += [PSCustomObject]@{
+                MprName = $m.DisplayName; MprComponentId = $m.ComponentId
+                Roles = ($roles -join ', '); Action = $m.ActionType
+                MPRType = $m.MPRType; Recommendation = $m.Recommendation
+            }
+        }
+    }
+    $s | Add-Member -NotePropertyName UsageRoles -NotePropertyValue $usageRoles -Force
+
+    if ($usageRoles.Count -eq 0) {
+        $s | Add-Member -NotePropertyName Recommendation -NotePropertyValue 'Unused — candidate for retirement' -Force
+        $s | Add-Member -NotePropertyName Justification -NotePropertyValue 'No MPR references this Set.' -Force
+        $s | Add-Member -NotePropertyName Confidence -NotePropertyValue 'Review' -Force
+        $s | Add-Member -NotePropertyName FullRecommendation -NotePropertyValue (New-FullRec -Title 'Unused Set — Retire' -Description "Set '$($s.DisplayName)' is not referenced by any MPR." -Steps @(
+            "1. Confirm via MIM Portal that the set is not used by built-in MPRs or operational scripts.",
+            "2. If unused: omit from migration. If still needed for reporting: replicate as a Dynamic Group or saved Graph query."
+        ) -Details @("Membership: $($s.MembershipType)") -Template 'Set-Unused' -Limitations @()) -Force
+    } else {
+        $mprNames = ($usageRoles | Select-Object -First 5 -ExpandProperty MprName | ForEach-Object { "'$_'" }) -join ', '
+        $more = if ($usageRoles.Count -gt 5) { " and $($usageRoles.Count - 5) more" } else { '' }
+        $rolesUnique = ($usageRoles | ForEach-Object { ($_.Roles -split ', ') } | Select-Object -Unique) -join ' / '
+        $s | Add-Member -NotePropertyName Recommendation -NotePropertyValue "See parent MPR(s) [$rolesUnique]: $mprNames$more" -Force
+        $s | Add-Member -NotePropertyName Justification -NotePropertyValue "Set is used as $rolesUnique by $($usageRoles.Count) MPR(s). Entra equivalent (Dynamic Group / AU / dynamic AU / static security group) is chosen per parent MPR." -Force
+        $s | Add-Member -NotePropertyName Confidence -NotePropertyValue 'Partial Equivalent' -Force
+        # Provide hint about Set translation based on filter
+        $entraHint = @()
+        if ($s.MembershipType -match 'Criteria') {
+            $entraHint += 'Criteria-based set → Dynamic Group (if Users/Devices) or Dynamic AU (if Users/Groups).'
+        } else {
+            $entraHint += 'Manual/explicit set → static Security Group or assigned AU membership.'
+        }
+        if ($rolesUnique -match 'Principal') { $entraHint += 'When used as Principal: map to the security group used as Access Package requestor scope, or as the assignee of the scoped role.' }
+        if ($rolesUnique -match 'Resource') { $entraHint += 'When used as Resource: map to the Administrative Unit scope, or as the Access Package resource role.' }
+        $s | Add-Member -NotePropertyName FullRecommendation -NotePropertyValue (New-FullRec -Title 'Migrate with parent MPR(s)' -Description "Set '$($s.DisplayName)' is used by $($usageRoles.Count) MPR(s) in role(s): $rolesUnique." -Steps (@(
+            "1. Open each parent MPR (see Usage Roles table below) for the consolidated migration plan."
+        ) + ($entraHint | ForEach-Object { "   - $_" })) -Details @("Membership: $($s.MembershipType)", "Filter preview: $((($s.Filter -replace '<[^>]+>','').Trim()).Substring(0,[Math]::Min(180,($s.Filter -replace '<[^>]+>','').Trim().Length)))") -Template 'Set-Derived' -Limitations @()) -Force
     }
 }
 
 Write-Host "  Done."
 Write-Host ""
+
 
 # ===== PHASE 7: CSVs =====
 Write-Host "Phase 7/8: Writing CSVs..."
@@ -1811,14 +2042,19 @@ function Render-FullRec($fr) {
     if (-not $fr) { return '<p><em>No detailed recommendation available.</em></p>' }
     $h = "<h4 class='fr-title'>$([System.Web.HttpUtility]::HtmlEncode($fr.Title))</h4>"
     if ($fr.Description) {
-        $h += "<div class='fr-desc'><h5>What This Component Does (Current MIM Behavior)</h5><p>$([System.Web.HttpUtility]::HtmlEncode($fr.Description))</p></div>"
+        $h += "<div class='fr-desc'><h5>What This Combination Is Doing Today In MIM</h5><p>$([System.Web.HttpUtility]::HtmlEncode($fr.Description))</p></div>"
     }
-    $h += '<div class="fr-steps"><h5>Entra ID Recommendation</h5><ol>'
+    $h += '<div class="fr-steps"><h5>Entra ID Recommendation (Implementation Steps)</h5><ol>'
     foreach ($step in $fr.Steps) { $h += "<li>$([System.Web.HttpUtility]::HtmlEncode($step))</li>" }
     $h += '</ol></div>'
     if ($fr.Details -and $fr.Details.Count -gt 0) {
-        $h += '<div class="fr-details"><h5>Additional Details</h5><ul>'
+        $h += '<div class="fr-details"><h5>Additional Details (Resolved Values)</h5><ul>'
         foreach ($d in $fr.Details) { $h += "<li>$([System.Web.HttpUtility]::HtmlEncode($d))</li>" }
+        $h += '</ul></div>'
+    }
+    if ($fr.Limitations -and @($fr.Limitations).Count -gt 0) {
+        $h += '<div class="fr-limits"><h5>⚠ Entra Feasibility Notes / Limitations</h5><ul>'
+        foreach ($l in $fr.Limitations) { if ($l) { $h += "<li>$([System.Web.HttpUtility]::HtmlEncode($l))</li>" } }
         $h += '</ul></div>'
     }
     return $h
@@ -1868,11 +2104,38 @@ tr:hover:not(.dp){background:rgba(0,120,212,.04)}.tw{max-height:550px;overflow-y
 .fr-details{background:rgba(0,120,212,.03);border-radius:6px;padding:.8rem 1rem;margin-bottom:1rem}
 .fr-details h5{color:var(--txt);font-size:.85rem;margin-bottom:.4rem}
 .fr-details ul{padding-left:1.2rem;font-size:.82rem;line-height:1.6}.fr-details li{margin-bottom:.2rem}
+.fr-limits{background:rgba(255,140,0,.08);border-left:3px solid var(--warn);border-radius:4px;padding:.7rem 1rem;margin-bottom:1rem}
+.fr-limits h5{color:var(--warn);font-size:.82rem;margin-bottom:.4rem;text-transform:uppercase;letter-spacing:.5px}
+.fr-limits ul{padding-left:1.2rem;font-size:.82rem;line-height:1.6}.fr-limits li{margin-bottom:.2rem}
+.pattern-badge{display:inline-block;padding:2px 8px;border-radius:4px;font-size:.7rem;font-weight:600;color:#fff;background:var(--purp);white-space:nowrap;margin-right:.3rem}
+.pattern-P0{background:var(--gray)}.pattern-P1a,.pattern-P1b,.pattern-P1c,.pattern-P1d,.pattern-P1e{background:var(--ok)}
+.pattern-P2{background:var(--pri)}.pattern-P3,.pattern-P3a,.pattern-P3b,.pattern-P4{background:#4a90c2}
+.pattern-P5{background:#8764b8}.pattern-P6a,.pattern-P6b{background:#e3008c}
+.pattern-P7{background:#00bcf2}.pattern-P8{background:var(--err)}.pattern-P9{background:var(--gray)}
+.usage-table{width:100%;border-collapse:collapse;margin:.5rem 0 1rem;font-size:.8rem}
+.usage-table th{background:var(--pri);color:#fff;padding:.4rem .6rem;text-align:left;font-weight:600}
+.usage-table td{padding:.4rem .6rem;border-bottom:1px solid var(--brd);vertical-align:top}
+.usage-table tr:hover{background:rgba(0,120,212,.04)}
+.usage-table .cmp-link{color:var(--pri);cursor:pointer;text-decoration:underline}
+.scope-box{background:rgba(0,120,212,.04);border-radius:6px;padding:.6rem 1rem;margin:.5rem 0 1rem;font-size:.82rem}
+.scope-box strong{color:var(--pri)}
+.flow-table{width:100%;border-collapse:collapse;margin:.5rem 0 1rem;font-size:.78rem}
+.flow-table th{background:var(--purp);color:#fff;padding:.35rem .5rem;text-align:left}
+.flow-table td{padding:.35rem .5rem;border-bottom:1px solid var(--brd);vertical-align:top}
+.flow-table .ftype{font-weight:600;color:var(--purp)}
+.flow-table .fnote{font-size:.75rem;color:var(--gray);font-style:italic}
+.collapse-section{margin:.5rem 0}
+.collapse-header{cursor:pointer;padding:.4rem .6rem;background:#f3f2f1;border-radius:4px;font-size:.85rem;font-weight:600;color:var(--pri);user-select:none}
+.collapse-header:hover{background:#edebe9}
+.collapse-header::before{content:'▸ ';display:inline-block;transition:transform .15s}
+.collapse-section.open .collapse-header::before{transform:rotate(90deg)}
+.collapse-body{display:none;padding:.5rem .6rem}
+.collapse-section.open .collapse-body{display:block}
 .clk{cursor:pointer}
 @media print{nav{display:none}.tw{max-height:none;overflow:visible}}
 </style></head><body>
-<nav><span class="nav-t">MIM &rarr; Entra ID Migration</span>
-<a href="#dash">Dashboard</a><a href="#attrs">Attributes</a><a href="#mprs">MPRs</a><a href="#wfs">Workflows</a><a href="#sets">Sets</a><a href="#srs">Sync Rules</a><a href="#gaps">Gaps</a></nav>
+<nav><span class="nav-t">MIM &rarr; Entra ID Migration (v3.2 MPR-Centric)</span>
+<a href="#dash">Dashboard</a><a href="#attrs">Attributes</a><a href="#mprs">Migration Patterns</a><a href="#wfs">Workflows</a><a href="#sets">Sets</a><a href="#srs">Sync Rules</a><a href="#gaps">Gaps</a></nav>
 <div class="ctr">
 <h1 id="dash">MIM to Entra ID &mdash; Migration Analysis Report</h1>
 <p style="color:var(--gray);margin-bottom:1rem">Generated: $(Get-Date -Format 'yyyy-MM-dd HH:mm') | Mode: Heuristic | Schema: $(Split-Path $SchemaPath -Leaf) | Data: $(Split-Path $DataPath -Leaf) ($('{0:N0}' -f ((Get-Item $DataPath).Length/1MB)) MB)</p>
@@ -1923,133 +2186,259 @@ foreach ($row in $customSchemaRows) {
 }
 [void]$sb.Append('</tbody></table></div>')
 
-# MPRs
-[void]$sb.Append("<h2 id='mprs'>Management Policy Rules ($($customMprs.Count))</h2>")
+# MPRs — Migration Patterns (MPR-centric v3.2)
+[void]$sb.Append("<h2 id='mprs'>Migration Patterns — Management Policy Rules ($($customMprs.Count))</h2>")
+[void]$sb.Append("<p style='font-size:.85rem;color:var(--gray);margin-bottom:.8rem'>Each MPR is the unit of migration. Click a row to see the consolidated recommendation derived from analyzing the MPR's principal/resource Sets, action/authorization/authentication Workflows, and any Sync Rules they trigger together. Feasibility limitations are surfaced inline.</p>")
 [void]$sb.Append('<input type="text" class="sb" placeholder="Search MPRs..." onkeyup="ft(this,''mt'')">')
-[void]$sb.Append('<div class="tw"><table id="mt"><thead><tr><th>Name</th><th>Type</th><th>Action</th><th>Grant</th><th>Recommendation</th><th>Justification</th><th>Conf</th></tr></thead><tbody>')
+[void]$sb.Append('<div class="tw"><table id="mt"><thead><tr><th>Name</th><th>Type</th><th>Pattern</th><th>Action</th><th>Grant</th><th>Recommendation</th><th>Conf</th></tr></thead><tbody>')
 foreach ($m in $customMprs) {
     $tb = if ($m.MPRType -eq 'Request') { '<span class="badge badge-req">Request</span>' } else { '<span class="badge badge-st">SetTrans</span>' }
     $gr = if ($m.GrantRight -match 'True') { 'Yes' } else { 'No' }
-    [void]$sb.Append("<tr class='clk' data-id='$($m.ComponentId)' onclick='td(this)'><td>$([System.Web.HttpUtility]::HtmlEncode($m.DisplayName))</td><td>$tb</td><td>$($m.ActionType)</td><td>$gr</td><td>$([System.Web.HttpUtility]::HtmlEncode($m.Recommendation))</td><td>$([System.Web.HttpUtility]::HtmlEncode($m.Justification))</td><td>$(Badge $m.Confidence)</td></tr>")
-    # Detail panel with full recommendation and related components
-    $frHtml = Render-FullRec $m.FullRec
-    $rh = ''; $relCount = 0; $maxRel = 20
+    $patternBadges = ''
+    if ($m.PatternIds) {
+        foreach ($pat in ($m.PatternIds -split ',')) {
+            $pat = $pat.Trim(); if (-not $pat) { continue }
+            $pName = if ($script:PatternNames.ContainsKey($pat)) { $script:PatternNames[$pat] } else { $pat }
+            $patternBadges += "<span class='pattern-badge pattern-$pat' title='$([System.Web.HttpUtility]::HtmlEncode($pName))'>$pat</span>"
+        }
+    }
+    [void]$sb.Append("<tr class='clk' data-id='$($m.ComponentId)' onclick='td(this)'><td>$([System.Web.HttpUtility]::HtmlEncode($m.DisplayName))</td><td>$tb</td><td>$patternBadges</td><td>$($m.ActionType)</td><td>$gr</td><td>$([System.Web.HttpUtility]::HtmlEncode($m.Recommendation))</td><td>$(Badge $m.Confidence)</td></tr>")
+
+    # ---- Detail panel (MPR-centric: Narrative + Scope + Collapsed Related + Full Recommendation) ----
+    $frHtml = Render-FullRec $m.FullRecommendation
+
+    # Resolve scope names/filters
+    $prinG = ($m.PrincipalSet -replace 'urn:uuid:','').Trim()
+    $resG  = ($m.ResourceCurrentSet -replace 'urn:uuid:','').Trim()
+    $resFG = ($m.ResourceFinalSet -replace 'urn:uuid:','').Trim()
+    $prinName = if ($prinG -and $guidToName.ContainsKey($prinG)) { $guidToName[$prinG] } else { '(any requestor)' }
+    $resName  = if ($resG  -and $guidToName.ContainsKey($resG))  { $guidToName[$resG]  } else { '(any resource)' }
+    $resFName = if ($resFG -and $guidToName.ContainsKey($resFG)) { $guidToName[$resFG] } else { '' }
+    $prinFilter = ''; $resFilter = ''
+    $prinObj = $customSets | Where-Object { $_.ObjectGuid -eq $prinG } | Select-Object -First 1
+    $resObj  = $customSets | Where-Object { $_.ObjectGuid -eq $resG } | Select-Object -First 1
+    if ($prinObj -and $prinObj.Filter) { $prinFilter = ([System.Web.HttpUtility]::HtmlDecode($prinObj.Filter) -replace '<[^>]+>','').Trim() }
+    if ($resObj  -and $resObj.Filter)  { $resFilter  = ([System.Web.HttpUtility]::HtmlDecode($resObj.Filter)  -replace '<[^>]+>','').Trim() }
+    $scopeBox = "<div class='scope-box'><strong>Scope (resolved)</strong><br/>" +
+                "&bull; <strong>Principal (WHO):</strong> $([System.Web.HttpUtility]::HtmlEncode($prinName))" + $(if($prinFilter){" — filter: <code>$([System.Web.HttpUtility]::HtmlEncode($prinFilter.Substring(0,[Math]::Min(220,$prinFilter.Length))))</code>"}else{''}) + "<br/>" +
+                "&bull; <strong>Resource (WHAT):</strong> $([System.Web.HttpUtility]::HtmlEncode($resName))" + $(if($resFilter){" — filter: <code>$([System.Web.HttpUtility]::HtmlEncode($resFilter.Substring(0,[Math]::Min(220,$resFilter.Length))))</code>"}else{''}) + "<br/>" +
+                $(if($resFName){"&bull; <strong>Resource Final:</strong> $([System.Web.HttpUtility]::HtmlEncode($resFName))<br/>"}else{''}) +
+                "&bull; <strong>Action:</strong> $($m.ActionType)" + $(if($m.ActionParameters){" on attributes <code>$([System.Web.HttpUtility]::HtmlEncode($m.ActionParameters))</code>"}else{''}) +
+                "</div>"
+
+    # Collapsed Related Workflows
+    $relWfsHtml = ''
+    $allWfPhases = @(
+        @{ Field='ActionWorkflows'; Phase='Action'; Badge='badge-act' }
+        @{ Field='AuthorizationWorkflows'; Phase='Authorization'; Badge='badge-st' }
+        @{ Field='AuthenticationWorkflows'; Phase='Authentication'; Badge='badge-review' }
+    )
+    $wfCount = 0
+    foreach ($phase in $allWfPhases) {
+        if (-not $m.($phase.Field)) { continue }
+        foreach ($ref in ($m.($phase.Field) -split '\|')) {
+            $ref = $ref.Trim() -replace 'urn:uuid:',''
+            if (-not $ref) { continue }
+            $wo = $customWfs | Where-Object { $_.ObjectGuid -eq $ref } | Select-Object -First 1
+            $wfName = if ($wo) { $wo.DisplayName } elseif ($guidToName.ContainsKey($ref)) { $guidToName[$ref] + ' (built-in)' } else { $ref.Substring(0,[Math]::Min(8,$ref.Length)) }
+            $wfActs = if ($wo) { $wo.Activities } else { '(not resolved)' }
+            $wfSr   = if ($wo -and $wo.SyncRuleRefs) { $wo.SyncRuleRefs -replace '\|',', ' } else { '' }
+            $idAttr = if ($wo) { "data-target='$($wo.ComponentId)'" } else { '' }
+            $linkOpen = if ($wo) { "<a class='cmp-link' $idAttr>" } else { '' }
+            $linkClose = if ($wo) { '</a>' } else { '' }
+            $relWfsHtml += "<tr><td><span class='badge $($phase.Badge)'>$($phase.Phase)</span></td><td>$linkOpen$([System.Web.HttpUtility]::HtmlEncode($wfName))$linkClose</td><td>$([System.Web.HttpUtility]::HtmlEncode($wfActs))</td><td>$([System.Web.HttpUtility]::HtmlEncode($wfSr))</td></tr>"
+            $wfCount++
+        }
+    }
+    $wfsSection = if ($wfCount -gt 0) {
+        "<div class='collapse-section'><div class='collapse-header' onclick='tc(this)'>Related Workflows ($wfCount)</div><div class='collapse-body'><table class='usage-table'><thead><tr><th>Phase</th><th>Workflow</th><th>Activities</th><th>Triggers Sync Rule(s)</th></tr></thead><tbody>$relWfsHtml</tbody></table></div></div>"
+    } else { '' }
+
+    # Collapsed Related Sync Rules (via Action WFs)
+    $relSrsHtml = ''; $srCount = 0
     if ($m.ActionWorkflows) {
         foreach ($ref in ($m.ActionWorkflows -split '\|')) {
-            if ($relCount -ge $maxRel) { break }
             $ref = $ref.Trim() -replace 'urn:uuid:',''
             $wo = $customWfs | Where-Object { $_.ObjectGuid -eq $ref } | Select-Object -First 1
-            if ($wo) { $rh += Render-RelLink $wo.ComponentId $wo.DisplayName 'badge-act' 'ActionWF' $wo.Recommendation $wo.Confidence; $relCount++ }
-            else {
-                $wn = if ($guidToName.ContainsKey($ref)) { $guidToName[$ref] } else { $ref.Substring(0,[Math]::Min(8,$ref.Length)) }
-                $rh += "<li><span class='badge badge-act'>ActionWF</span> $([System.Web.HttpUtility]::HtmlEncode($wn)) <span class='rel-rec'>Built-in workflow</span></li>"; $relCount++
+            if ($wo -and $wo.SyncRuleRefs) {
+                foreach ($srRef in ($wo.SyncRuleRefs -split '\|')) {
+                    $srRef = $srRef.Trim(); if (-not $srRef) { continue }
+                    $srObj = $syncRules | Where-Object { $_.DisplayName -eq $srRef -or $_.ObjectGuid -eq $srRef } | Select-Object -First 1
+                    if ($srObj) {
+                        $dirL = if ($srObj.DirectionLabel) { $srObj.DirectionLabel } else { $srObj.Direction }
+                        $sysN = if ($srObj.ConnectedSystemName) { $srObj.ConnectedSystemName } else { 'n/a' }
+                        $frc = if ($srObj.FlowRuleCount) { $srObj.FlowRuleCount } else { 0 }
+                        $relSrsHtml += "<tr><td><a class='cmp-link' data-target='$($srObj.ComponentId)'>$([System.Web.HttpUtility]::HtmlEncode($srObj.DisplayName))</a></td><td>$dirL</td><td>$([System.Web.HttpUtility]::HtmlEncode($sysN))</td><td>$($srObj.ConnectedObjectType) &rarr; $($srObj.MetaverseObjectType)</td><td>$frc flow rule(s)</td></tr>"
+                        $srCount++
+                    }
+                }
             }
         }
     }
-    if ($m.AuthorizationWorkflows) {
-        foreach ($ref in ($m.AuthorizationWorkflows -split '\|')) {
-            if ($relCount -ge $maxRel) { break }
-            $ref = $ref.Trim() -replace 'urn:uuid:',''
-            $wo = $customWfs | Where-Object { $_.ObjectGuid -eq $ref } | Select-Object -First 1
-            if ($wo) { $rh += Render-RelLink $wo.ComponentId $wo.DisplayName 'badge-st' 'AuthZWF' $wo.Recommendation $wo.Confidence; $relCount++ }
-        }
+    $srsSection = if ($srCount -gt 0) {
+        "<div class='collapse-section'><div class='collapse-header' onclick='tc(this)'>Related Sync Rules ($srCount)</div><div class='collapse-body'><table class='usage-table'><thead><tr><th>Sync Rule</th><th>Direction</th><th>Connected System</th><th>Object Map</th><th>Flows</th></tr></thead><tbody>$relSrsHtml</tbody></table></div></div>"
+    } else { '' }
+
+    # Collapsed Related Sets
+    $relSetsHtml = ''; $setCount = 0
+    foreach ($sf in @(@{Field='PrincipalSet';Role='Principal'}, @{Field='ResourceCurrentSet';Role='Resource Current'}, @{Field='ResourceFinalSet';Role='Resource Final'})) {
+        $sref = $m.($sf.Field)
+        if (-not $sref) { continue }
+        $sref = $sref -replace 'urn:uuid:',''
+        $so = $customSets | Where-Object { $_.ObjectGuid -eq $sref } | Select-Object -First 1
+        $sName = if ($so) { $so.DisplayName } elseif ($guidToName.ContainsKey($sref)) { $guidToName[$sref] + ' (built-in)' } else { $sref.Substring(0,[Math]::Min(8,$sref.Length)) }
+        $sFilter = if ($so -and $so.Filter) { ([System.Web.HttpUtility]::HtmlDecode($so.Filter) -replace '<[^>]+>','').Trim() } else { '' }
+        $sFilterShort = if ($sFilter) { $sFilter.Substring(0,[Math]::Min(200,$sFilter.Length)) } else { '' }
+        $sLink = if ($so) { "<a class='cmp-link' data-target='$($so.ComponentId)'>$([System.Web.HttpUtility]::HtmlEncode($sName))</a>" } else { [System.Web.HttpUtility]::HtmlEncode($sName) }
+        $relSetsHtml += "<tr><td><span class='badge badge-st'>$($sf.Role)</span></td><td>$sLink</td><td><code style='font-size:.75rem'>$([System.Web.HttpUtility]::HtmlEncode($sFilterShort))</code></td></tr>"
+        $setCount++
     }
-    if ($m.AuthenticationWorkflows) {
-        foreach ($ref in ($m.AuthenticationWorkflows -split '\|')) {
-            if ($relCount -ge $maxRel) { break }
-            $ref = $ref.Trim() -replace 'urn:uuid:',''
-            $wo = $customWfs | Where-Object { $_.ObjectGuid -eq $ref } | Select-Object -First 1
-            if ($wo) { $rh += Render-RelLink $wo.ComponentId $wo.DisplayName 'badge-review' 'AuthNWF' $wo.Recommendation $wo.Confidence; $relCount++ }
-        }
-    }
-    foreach ($sf in @('PrincipalSet','ResourceCurrentSet','ResourceFinalSet')) {
-        if ($relCount -ge $maxRel) { break }
-        $sref = $m.$sf
-        if ($sref) {
-            $sref = $sref -replace 'urn:uuid:',''
-            $so = $customSets | Where-Object { $_.ObjectGuid -eq $sref } | Select-Object -First 1
-            if ($so) { $rh += Render-RelLink $so.ComponentId $so.DisplayName 'badge-st' $sf $so.Recommendation $so.Confidence; $relCount++ }
-            else {
-                $sn = if ($guidToName.ContainsKey($sref)) { $guidToName[$sref] } else { $sref.Substring(0,[Math]::Min(8,$sref.Length)) }
-                $rh += "<li><span class='badge badge-st'>$sf</span> $([System.Web.HttpUtility]::HtmlEncode($sn)) <span class='rel-rec'>Built-in set</span></li>"; $relCount++
+    $setsSection = if ($setCount -gt 0) {
+        "<div class='collapse-section'><div class='collapse-header' onclick='tc(this)'>Sets used ($setCount)</div><div class='collapse-body'><table class='usage-table'><thead><tr><th>Role</th><th>Set</th><th>Filter (XPath)</th></tr></thead><tbody>$relSetsHtml</tbody></table></div></div>"
+    } else { '' }
+
+    # Related MPRs sharing scope (heuristic: same ResourceCurrentSet + ActionType)
+    $relatedMprsHtml = ''
+    $relMprCount = 0
+    if ($m.ResourceCurrentSet -and $m.ActionType) {
+        $myKey = "$resG|$($m.ActionType)"
+        foreach ($other in $customMprs) {
+            if ($other.ObjectGuid -eq $m.ObjectGuid) { continue }
+            $otherKey = "$(($other.ResourceCurrentSet -replace 'urn:uuid:','').Trim())|$($other.ActionType)"
+            if ($otherKey -eq $myKey -and $resG) {
+                $relatedMprsHtml += "<tr><td><a class='cmp-link' data-target='$($other.ComponentId)'>$([System.Web.HttpUtility]::HtmlEncode($other.DisplayName))</a></td><td>$($other.MPRType)</td><td>$([System.Web.HttpUtility]::HtmlEncode($other.Recommendation))</td><td>$(Badge $other.Confidence)</td></tr>"
+                $relMprCount++
+                if ($relMprCount -ge 20) { break }
             }
         }
     }
-    if (-not $rh) { $rh = '<li>No related components</li>' }
-    [void]$sb.Append("<tr class='dp'><td colspan='7'><div class='dc'>$frHtml<h4>Related Components</h4><ul class='rl'>$rh</ul></div></td></tr>")
+    $relMprsSection = if ($relMprCount -gt 0) {
+        "<div class='collapse-section'><div class='collapse-header' onclick='tc(this)'>Related MPRs sharing scope ($relMprCount)</div><div class='collapse-body'><table class='usage-table'><thead><tr><th>MPR</th><th>Type</th><th>Recommendation</th><th>Conf</th></tr></thead><tbody>$relatedMprsHtml</tbody></table></div></div>"
+    } else { '' }
+
+    [void]$sb.Append("<tr class='dp'><td colspan='7'><div class='dc'>$scopeBox$wfsSection$srsSection$setsSection$relMprsSection$frHtml</div></td></tr>")
 }
 [void]$sb.Append('</tbody></table></div>')
 
-# WORKFLOWS
-[void]$sb.Append("<h2 id='wfs'>Workflows ($($customWfs.Count))</h2>")
+# WORKFLOWS — derived from parent MPRs (v3.2)
+[void]$sb.Append("<h2 id='wfs'>Workflows ($($customWfs.Count)) — supporting context</h2>")
+[void]$sb.Append("<p style='font-size:.85rem;color:var(--gray);margin-bottom:.8rem'>Workflows are NOT migrated as independent units in v3.2. Their activities become tasks inside the parent MPR's recommendation (LCW tasks, Logic App actions, Access Package settings). Each row shows where the workflow is used.</p>")
 [void]$sb.Append('<input type="text" class="sb" placeholder="Search workflows..." onkeyup="ft(this,''wt'')">')
-[void]$sb.Append('<div class="tw"><table id="wt"><thead><tr><th>Name</th><th>Phase</th><th>Activities</th><th>Script</th><th>Recommendation</th><th>Justification</th><th>Conf</th></tr></thead><tbody>')
+[void]$sb.Append('<div class="tw"><table id="wt"><thead><tr><th>Name</th><th>Phase Type</th><th>Activities</th><th>Script</th><th>Used By</th><th>Conf</th></tr></thead><tbody>')
 foreach ($w in $customWfs) {
     $scr = if ($w.HasEmbeddedScript -eq 'Yes') { '<span class="badge badge-scr">Script</span>' } else { '-' }
-    [void]$sb.Append("<tr class='clk' data-id='$($w.ComponentId)' onclick='td(this)'><td>$([System.Web.HttpUtility]::HtmlEncode($w.DisplayName))</td><td>$($w.WorkflowType)</td><td>$($w.Activities)</td><td>$scr</td><td>$([System.Web.HttpUtility]::HtmlEncode($w.Recommendation))</td><td>$([System.Web.HttpUtility]::HtmlEncode($w.Justification))</td><td>$(Badge $w.Confidence)</td></tr>")
-    # Detail panel — use precomputed maps for richer relationships
-    $frHtml = Render-FullRec $w.FullRec
-    $rh = ''; $relCount = 0; $maxRel = 20
-    # Related MPRs (precomputed)
-    $relMprs2 = if ($w.ObjectGuid -and $wfGuidToMprs.ContainsKey($w.ObjectGuid)) { $wfGuidToMprs[$w.ObjectGuid] } else { @() }
-    foreach ($rm in $relMprs2) { if ($relCount -ge $maxRel) { break }; $rh += Render-RelLink $rm.ComponentId $rm.DisplayName 'badge-req' 'MPR' $rm.Recommendation $rm.Confidence; $relCount++ }
-    # Related Sets (precomputed via MPR chain)
-    $relSets2 = if ($w.ObjectGuid -and $wfGuidToSets.ContainsKey($w.ObjectGuid)) { $wfGuidToSets[$w.ObjectGuid] } else { @() }
-    foreach ($rs in $relSets2) { if ($relCount -ge $maxRel) { break }; $rh += Render-RelLink $rs.ComponentId $rs.DisplayName 'badge-st' 'Set' $rs.Recommendation $rs.Confidence; $relCount++ }
-    # Related Sync Rules (precomputed from XOML refs)
-    if ($w.ObjectGuid -and $wfGuidToSyncRules.ContainsKey($w.ObjectGuid)) {
-        foreach ($srRef in $wfGuidToSyncRules[$w.ObjectGuid]) {
-            if ($relCount -ge $maxRel) { break }
-            $srObj = $syncRules | Where-Object { $_.DisplayName -eq $srRef -or $_.ObjectID -eq $srRef } | Select-Object -First 1
-            if ($srObj) { $rh += "<li><span class='badge badge-direct'>SyncRule</span> $([System.Web.HttpUtility]::HtmlEncode($srObj.DisplayName)) <span class='rel-rec'>$($srObj.Recommendation)</span> $(Badge $srObj.Confidence)</li>" }
-            else { $rh += "<li><span class='badge badge-direct'>SyncRule</span> $([System.Web.HttpUtility]::HtmlEncode($srRef))</li>" }
-            $relCount++
+    $usedByCount = if ($w.UsageInstances) { @($w.UsageInstances).Count } else { 0 }
+    $usedByCell = if ($usedByCount -eq 0) { "<em>orphan</em>" } else { "$usedByCount MPR(s)" }
+    [void]$sb.Append("<tr class='clk' data-id='$($w.ComponentId)' onclick='td(this)'><td>$([System.Web.HttpUtility]::HtmlEncode($w.DisplayName))</td><td>$($w.WorkflowType)</td><td>$([System.Web.HttpUtility]::HtmlEncode($w.Activities))</td><td>$scr</td><td>$usedByCell</td><td>$(Badge $w.Confidence)</td></tr>")
+
+    # Detail panel: Usage Instances table + activity breakdown + sync rule refs + FullRec
+    $frHtml = Render-FullRec $w.FullRecommendation
+    $usageHtml = ''
+    if ($w.UsageInstances -and @($w.UsageInstances).Count -gt 0) {
+        $rows = ''
+        foreach ($ui in $w.UsageInstances) {
+            $rows += "<tr><td><a class='cmp-link' data-target='$($ui.MprComponentId)'>$([System.Web.HttpUtility]::HtmlEncode($ui.MprName))</a></td><td><span class='badge badge-act'>$($ui.Phase)</span></td><td>$($ui.Action)</td><td>$([System.Web.HttpUtility]::HtmlEncode($ui.PrincipalSet))</td><td>$([System.Web.HttpUtility]::HtmlEncode($ui.ResourceSet))</td><td>$([System.Web.HttpUtility]::HtmlEncode($ui.Recommendation))</td></tr>"
         }
+        $usageHtml = "<h4>Usage Instances (one row per parent MPR)</h4><table class='usage-table'><thead><tr><th>Parent MPR</th><th>Phase</th><th>Action</th><th>Principal</th><th>Resource</th><th>Recommendation (from parent)</th></tr></thead><tbody>$rows</tbody></table>"
+    } else {
+        $usageHtml = "<p><em>No enabled custom MPR references this workflow. Verify before retiring.</em></p>"
     }
-    $totalRel2 = @($relMprs2).Count + @($relSets2).Count + $(if ($w.ObjectGuid -and $wfGuidToSyncRules.ContainsKey($w.ObjectGuid)) { $wfGuidToSyncRules[$w.ObjectGuid].Count } else { 0 })
-    if ($relCount -ge $maxRel -and $totalRel2 -gt $maxRel) { $rh += "<li><em>Showing $maxRel of $totalRel2 related components</em></li>" }
-    if (-not $rh) { $rh = '<li>No related components</li>' }
-    $attrHtml = if ($w.ReferencedAttributes) { "<h4>Referenced Attributes</h4><p class='rel-rec'>$([System.Web.HttpUtility]::HtmlEncode($w.ReferencedAttributes))</p>" } else { '' }
-    [void]$sb.Append("<tr class='dp'><td colspan='7'><div class='dc'>$frHtml$attrHtml<h4>Related Components</h4><ul class='rl'>$rh</ul></div></td></tr>")
+    $srRefHtml = if ($w.SyncRuleRefs) { "<p style='font-size:.82rem'><strong>Sync Rules referenced (from XOML):</strong> $([System.Web.HttpUtility]::HtmlEncode($w.SyncRuleRefs -replace '\|',', '))</p>" } else { '' }
+    $attrHtml = if ($w.ReferencedAttributes) { "<p style='font-size:.82rem'><strong>Referenced attributes:</strong> $([System.Web.HttpUtility]::HtmlEncode($w.ReferencedAttributes))</p>" } else { '' }
+    [void]$sb.Append("<tr class='dp'><td colspan='6'><div class='dc'>$usageHtml$srRefHtml$attrHtml$frHtml</div></td></tr>")
 }
 [void]$sb.Append('</tbody></table></div>')
 
-# SETS
-[void]$sb.Append("<h2 id='sets'>Sets ($($customSets.Count))</h2>")
+# SETS — derived from parent MPRs (v3.2)
+[void]$sb.Append("<h2 id='sets'>Sets ($($customSets.Count)) — supporting context</h2>")
+[void]$sb.Append("<p style='font-size:.85rem;color:var(--gray);margin-bottom:.8rem'>Sets are NOT migrated as independent units. Their Entra equivalent (Dynamic Group / AU / static Security Group / dynamic AU) is chosen per parent MPR based on the role the Set plays. Each row shows where the Set is used.</p>")
 [void]$sb.Append('<input type="text" class="sb" placeholder="Search sets..." onkeyup="ft(this,''st'')">')
-[void]$sb.Append('<div class="tw"><table id="st"><thead><tr><th>Name</th><th>Type</th><th>Filter Attrs</th><th>Recommendation</th><th>Justification</th><th>Conf</th></tr></thead><tbody>')
+[void]$sb.Append('<div class="tw"><table id="st"><thead><tr><th>Name</th><th>Type</th><th>Filter Attrs</th><th>Used By</th><th>Recommendation</th><th>Conf</th></tr></thead><tbody>')
 foreach ($s in $customSets) {
-    [void]$sb.Append("<tr class='clk' data-id='$($s.ComponentId)' onclick='td(this)'><td>$([System.Web.HttpUtility]::HtmlEncode($s.DisplayName))</td><td>$($s.MembershipType)</td><td>$($s.ReferencedAttributes)</td><td>$([System.Web.HttpUtility]::HtmlEncode($s.Recommendation))</td><td>$([System.Web.HttpUtility]::HtmlEncode($s.Justification))</td><td>$(Badge $s.Confidence)</td></tr>")
-    # Detail panel — precomputed relationships
-    $frHtml = Render-FullRec $s.FullRec
-    $rh = ''; $relCount = 0; $maxRel = 20
-    # Related MPRs (precomputed)
-    $relMprs3 = if ($s.ObjectGuid -and $setGuidToMprs.ContainsKey($s.ObjectGuid)) { $setGuidToMprs[$s.ObjectGuid] } else { @() }
-    foreach ($rm in $relMprs3) { if ($relCount -ge $maxRel) { break }; $rh += Render-RelLink $rm.ComponentId $rm.DisplayName 'badge-req' 'MPR' $rm.Recommendation $rm.Confidence; $relCount++ }
-    # Related Workflows (via MPRs that use this set → their action workflows)
-    $relWfViaSet = [System.Collections.Generic.List[object]]::new()
-    foreach ($rm in $relMprs3) {
-        if ($rm.ActionWorkflows) {
-            foreach ($wref in ($rm.ActionWorkflows -split '\|')) {
-                $wref = $wref.Trim() -replace 'urn:uuid:',''
-                $matchWf = $customWfs | Where-Object { $_.ObjectGuid -eq $wref } | Select-Object -First 1
-                if ($matchWf -and $relWfViaSet.IndexOf($matchWf) -lt 0) { $relWfViaSet.Add($matchWf) }
-            }
+    $usedByCount = if ($s.UsageRoles) { @($s.UsageRoles).Count } else { 0 }
+    $usedByCell = if ($usedByCount -eq 0) { "<em>unused</em>" } else { "$usedByCount MPR(s)" }
+    [void]$sb.Append("<tr class='clk' data-id='$($s.ComponentId)' onclick='td(this)'><td>$([System.Web.HttpUtility]::HtmlEncode($s.DisplayName))</td><td>$($s.MembershipType)</td><td>$([System.Web.HttpUtility]::HtmlEncode($s.ReferencedAttributes))</td><td>$usedByCell</td><td>$([System.Web.HttpUtility]::HtmlEncode($s.Recommendation))</td><td>$(Badge $s.Confidence)</td></tr>")
+    $frHtml = Render-FullRec $s.FullRecommendation
+    $usageHtml = ''
+    if ($s.UsageRoles -and @($s.UsageRoles).Count -gt 0) {
+        $rows = ''
+        foreach ($ur in $s.UsageRoles) {
+            $rows += "<tr><td><a class='cmp-link' data-target='$($ur.MprComponentId)'>$([System.Web.HttpUtility]::HtmlEncode($ur.MprName))</a></td><td>$($ur.MPRType)</td><td><span class='badge badge-st'>$([System.Web.HttpUtility]::HtmlEncode($ur.Roles))</span></td><td>$($ur.Action)</td><td>$([System.Web.HttpUtility]::HtmlEncode($ur.Recommendation))</td></tr>"
         }
+        $usageHtml = "<h4>Usage Roles (one row per parent MPR)</h4><table class='usage-table'><thead><tr><th>Parent MPR</th><th>MPR Type</th><th>Role(s)</th><th>Action</th><th>Recommendation (from parent)</th></tr></thead><tbody>$rows</tbody></table>"
+    } else {
+        $usageHtml = "<p><em>No MPR references this Set. Candidate for retirement.</em></p>"
     }
-    foreach ($rw in $relWfViaSet) { if ($relCount -ge $maxRel) { break }; $rh += Render-RelLink $rw.ComponentId $rw.DisplayName 'badge-act' 'Workflow' $rw.Recommendation $rw.Confidence; $relCount++ }
-    $totalRel3 = @($relMprs3).Count + $relWfViaSet.Count
-    if ($relCount -ge $maxRel -and $totalRel3 -gt $maxRel) { $rh += "<li><em>Showing $maxRel of $totalRel3 related components</em></li>" }
-    if (-not $rh) { $rh = '<li>No related components</li>' }
-    [void]$sb.Append("<tr class='dp'><td colspan='6'><div class='dc'>$frHtml<h4>Related Components</h4><ul class='rl'>$rh</ul></div></td></tr>")
+    $filterPreview = ''
+    if ($s.Filter) {
+        $f = ([System.Web.HttpUtility]::HtmlDecode($s.Filter) -replace '<[^>]+>','').Trim()
+        $filterPreview = "<p style='font-size:.82rem'><strong>Filter (XPath):</strong> <code>$([System.Web.HttpUtility]::HtmlEncode($f.Substring(0,[Math]::Min(400,$f.Length))))</code></p>"
+    }
+    [void]$sb.Append("<tr class='dp'><td colspan='6'><div class='dc'>$usageHtml$filterPreview$frHtml</div></td></tr>")
 }
 [void]$sb.Append('</tbody></table></div>')
 
-# SYNC RULES
+# SYNC RULES — expandable with flow rules + category (v3.2)
 [void]$sb.Append("<h2 id='srs'>Synchronization Rules ($($syncRules.Count))</h2>")
-[void]$sb.Append('<div class="tw"><table><thead><tr><th>Name</th><th>Direction</th><th>System</th><th>Objects</th><th>Recommendation</th><th>Justification</th><th>Conf</th></tr></thead><tbody>')
+[void]$sb.Append("<p style='font-size:.85rem;color:var(--gray);margin-bottom:.8rem'>Sync Rules are categorized as MPR-Triggered (migrate with parent), Baseline Fabric (migrate as Entra Connect / provisioning rules), or Unused. Click a row to see the lifecycle behavior, attribute flow rules, and per-flow Entra mapping recommendations.</p>")
+[void]$sb.Append('<input type="text" class="sb" placeholder="Search sync rules..." onkeyup="ft(this,''srt'')">')
+[void]$sb.Append('<div class="tw"><table id="srt"><thead><tr><th>Name</th><th>Category</th><th>Direction</th><th>System</th><th>Objects</th><th>Flows</th><th>Recommendation</th><th>Conf</th></tr></thead><tbody>')
 foreach ($sr in $syncRules) {
-    [void]$sb.Append("<tr><td>$([System.Web.HttpUtility]::HtmlEncode($sr.DisplayName))</td><td>$($sr.Direction)</td><td>$($sr.ConnectedSystemName)</td><td>$($sr.ConnectedObjectType) &rarr; $($sr.MetaverseObjectType)</td><td>$([System.Web.HttpUtility]::HtmlEncode($sr.Recommendation))</td><td>$([System.Web.HttpUtility]::HtmlEncode($sr.Justification))</td><td>$(Badge $sr.Confidence)</td></tr>")
+    $dirLabel = if ($sr.DirectionLabel) { $sr.DirectionLabel } else { $sr.Direction }
+    $catBadge = switch ($sr.SyncRuleCategory) {
+        'MPR-Triggered' { '<span class="badge badge-req">MPR-Triggered</span>' }
+        'Baseline-Fabric' { '<span class="badge badge-direct">Baseline</span>' }
+        'Filter-Based-Outbound' { '<span class="badge badge-partial">Filter-Based</span>' }
+        'WF-Triggered' { '<span class="badge badge-review">WF-Triggered</span>' }
+        default { '<span class="badge badge-na">Unused</span>' }
+    }
+    $sysN = if ($sr.ConnectedSystemName) { $sr.ConnectedSystemName } else { 'n/a' }
+    $flowCnt = if ($sr.FlowRuleCount) { $sr.FlowRuleCount } else { 0 }
+    [void]$sb.Append("<tr class='clk' data-id='$($sr.ComponentId)' onclick='td(this)'><td>$([System.Web.HttpUtility]::HtmlEncode($sr.DisplayName))</td><td>$catBadge</td><td>$dirLabel</td><td>$([System.Web.HttpUtility]::HtmlEncode($sysN))</td><td>$($sr.ConnectedObjectType) &rarr; $($sr.MetaverseObjectType)</td><td>$flowCnt</td><td>$([System.Web.HttpUtility]::HtmlEncode($sr.Recommendation))</td><td>$(Badge $sr.Confidence)</td></tr>")
+
+    # Detail panel: lifecycle + flow rules + triggering MPRs/WFs + FullRec
+    $frHtml = Render-FullRec $sr.FullRecommendation
+
+    # Lifecycle table
+    $lifecycleRows = @()
+    if ($sr.CreatesConnectedSystemObject) { $lifecycleRows += "<tr><td>Creates Connected-System Object</td><td>$($sr.CreatesConnectedSystemObject)</td></tr>" }
+    if ($sr.CreatesMetaverseObject)       { $lifecycleRows += "<tr><td>Creates Metaverse Object</td><td>$($sr.CreatesMetaverseObject)</td></tr>" }
+    if ($sr.DisconnectsConnectedSystemObject) { $lifecycleRows += "<tr><td>Disconnect → Deprovision CS Object</td><td>$($sr.DisconnectsConnectedSystemObject)</td></tr>" }
+    if ($sr.OutboundIsFilterBased)        { $lifecycleRows += "<tr><td>Outbound Is Filter-Based</td><td>$($sr.OutboundIsFilterBased)</td></tr>" }
+    if ($sr.RelationshipCriteria)         { $lifecycleRows += "<tr><td>Relationship Criteria (Join Key)</td><td><code style='font-size:.75rem'>$([System.Web.HttpUtility]::HtmlEncode($sr.RelationshipCriteria))</code></td></tr>" }
+    if ($sr.ConnectorFilter)              { $lifecycleRows += "<tr><td>Connector Filter (Scope)</td><td><code style='font-size:.75rem'>$([System.Web.HttpUtility]::HtmlEncode($sr.ConnectorFilter))</code></td></tr>" }
+    if ($sr.OutboundScopingFilter)        { $lifecycleRows += "<tr><td>Outbound Scoping Filter</td><td><code style='font-size:.75rem'>$([System.Web.HttpUtility]::HtmlEncode($sr.OutboundScopingFilter))</code></td></tr>" }
+    $lifecycleHtml = if ($lifecycleRows.Count -gt 0) {
+        "<h4>Object Lifecycle Model</h4><table class='usage-table'><thead><tr><th>Property</th><th>Value</th></tr></thead><tbody>$($lifecycleRows -join '')</tbody></table>"
+    } else { '' }
+
+    # Triggering MPRs
+    $triggerHtml = ''
+    if ($sr.TriggeringMprNames) {
+        $names = $sr.TriggeringMprNames -split ' \| '
+        $rows = ''
+        foreach ($n in $names) {
+            $mref = $customMprs | Where-Object { $_.DisplayName -eq $n } | Select-Object -First 1
+            $link = if ($mref) { "<a class='cmp-link' data-target='$($mref.ComponentId)'>$([System.Web.HttpUtility]::HtmlEncode($n))</a>" } else { [System.Web.HttpUtility]::HtmlEncode($n) }
+            $rec = if ($mref) { $mref.Recommendation } else { '' }
+            $rows += "<tr><td>$link</td><td>$([System.Web.HttpUtility]::HtmlEncode($rec))</td></tr>"
+        }
+        $triggerHtml = "<h4>Triggering MPR(s)</h4><table class='usage-table'><thead><tr><th>MPR</th><th>Parent Recommendation</th></tr></thead><tbody>$rows</tbody></table>"
+    }
+
+    # Flow rules table — each flow → Entra mapping
+    $flowHtml = ''
+    if ($sr.FlowRulesWithMapping -and @($sr.FlowRulesWithMapping).Count -gt 0) {
+        $rows = ''
+        foreach ($f in $sr.FlowRulesWithMapping) {
+            $srcCell = [System.Web.HttpUtility]::HtmlEncode($f.Source)
+            if ($f.IsExpression -eq $true -or $f.IsExpression -eq 'True') { $srcCell = "<code>$([System.Web.HttpUtility]::HtmlEncode($f.Expression))</code>" }
+            $rows += "<tr><td>$srcCell</td><td><strong>$([System.Web.HttpUtility]::HtmlEncode($f.Destination))</strong></td><td class='ftype'>$($f.FlowType)</td><td>$([System.Web.HttpUtility]::HtmlEncode($f.EntraType))</td><td>$([System.Web.HttpUtility]::HtmlEncode($f.EntraFamily))<div class='fnote'>$([System.Web.HttpUtility]::HtmlEncode($f.EntraNote))</div></td></tr>"
+        }
+        $flowHtml = "<h4>Attribute Flow Rules ($((@($sr.FlowRulesWithMapping)).Count)) — Per-Flow Entra Mapping Recommendation</h4><table class='flow-table'><thead><tr><th>Source (MIM)</th><th>Destination</th><th>Flow Type</th><th>Mapping Type (Entra)</th><th>Entra Mapping Family</th></tr></thead><tbody>$rows</tbody></table>"
+    }
+
+    [void]$sb.Append("<tr class='dp'><td colspan='8'><div class='dc'>$lifecycleHtml$triggerHtml$flowHtml$frHtml</div></td></tr>")
 }
 [void]$sb.Append('</tbody></table></div>')
 
@@ -2077,6 +2466,7 @@ if ($gaps.Count -gt 0) {
 <script>
 function ft(i,t){const f=i.value.toLowerCase(),tb=document.getElementById(t),rows=tb.querySelectorAll('tbody tr');rows.forEach(r=>{if(r.classList.contains('dp')){r.style.display='none';r.classList.remove('open');return}r.style.display=r.textContent.toLowerCase().includes(f)?'':'none'})}
 function td(r){const d=r.nextElementSibling;if(d&&d.classList.contains('dp')){if(d.classList.contains('open')){d.style.display='none';d.classList.remove('open')}else{document.querySelectorAll('.dp.open').forEach(p=>{p.style.display='none';p.classList.remove('open')});d.style.display='table-row';d.classList.add('open')}}}
+function tc(h){const s=h.parentElement;s.classList.toggle('open')}
 function navTo(id){const row=document.querySelector('[data-id="'+id+'"]');if(!row)return;const tw=row.closest('.tw');if(tw)tw.style.maxHeight='none';row.scrollIntoView({behavior:'smooth',block:'center'});setTimeout(()=>{row.style.background='rgba(0,120,212,0.12)';const d=row.nextElementSibling;if(d&&d.classList.contains('dp')&&!d.classList.contains('open')){document.querySelectorAll('.dp.open').forEach(p=>{p.style.display='none';p.classList.remove('open')});d.style.display='table-row';d.classList.add('open')}setTimeout(()=>{row.style.background=''},2000)},300)}
 document.addEventListener('click',function(e){const link=e.target.closest('.cmp-link');if(link){e.preventDefault();e.stopPropagation();navTo(link.dataset.target)}})
 </script></body></html>
